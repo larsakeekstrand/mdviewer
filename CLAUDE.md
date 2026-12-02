@@ -695,7 +695,7 @@ Windows-specific gotchas:
   remain in the `bundle.icon` array in `tauri.conf.json`.
 - **Code signing.** Windows builds are unsigned, like macOS. README
   documents the SmartScreen "More info → Run anyway" workaround.
-- **CI** runs on `macos-14` AND `windows-latest` matrix entries in
+- **CI** runs on `macos-15` AND `windows-latest` matrix entries in
   `ci.yml` for every PR. The release workflow has separate
   `build-macos` and `build-windows` jobs; only the macOS job sets
   `releaseBody` so the Windows job doesn't clobber it.
