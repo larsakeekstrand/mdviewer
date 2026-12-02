@@ -433,7 +433,10 @@ icon.svg          — source for icon regeneration
   Files…** (⌘⇧F) to search the whole open tree. All three open a sidebar
   takeover (`<section id="search-panel">` sibling to `<ul id="tree">`,
   toggled by `.searching` on the sidebar). Backend is
-  `src-tauri/src/search.rs` (uses ripgrep's `ignore` crate walker; with
+  `src-tauri/src/search.rs` (uses ripgrep's `ignore` crate *parallel* walker,
+  `build_parallel`: reading files is syscall-bound, and one thread ran no
+  faster than `cat` over the same tree, so threads overlap the reads; matches
+  are merged under a mutex and sorted by path/line/column at the end; with
   `standard_filters(false)` it behaves like walkdir, and with
   `git_ignore`/`git_exclude`/`git_global`/`ignore` enabled it honors all
   the standard ignore sources). The substring matcher mirrors
@@ -441,7 +444,12 @@ icon.svg          — source for icon regeneration
   whole-word options, Unicode-aware case-insensitive via
   `str::to_lowercase`. Detected binaries (NUL in first 8 KB) and files
   >10 MB are skipped, plus a per-file cap of 200 matches and a total cap
-  of 5000 (truncation flag surfaced in the footer). The "Include
+  of 5000 (truncation flag surfaced in the footer; when it trips, *which*
+  matches are kept depends on which files finished first). Each file is
+  lowercased once and skipped if it doesn't contain the term; match offsets
+  are mapped back to the original line when lowercasing changed its byte
+  length (`İ` → `i̇`), and the scan steps over whole characters. Stepping a
+  byte at a time used to panic on any non-ASCII match. The "Include
   .gitignored files" toggle is OFF by default — IPC sends
   `respectGitignore=true` unless the user flips it. `SearchOpts::default()`
   in Rust is the *opposite* (all flags false, "least filtering") so tests
