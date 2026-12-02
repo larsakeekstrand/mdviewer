@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "mdviewer"
-version = "1.25.0"
+version = "1.25.1-rc.1"
 dependencies = [
  "base64 0.22.1",
  "calamine",
