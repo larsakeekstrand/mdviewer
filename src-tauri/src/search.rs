@@ -1,6 +1,6 @@
 //! Folder content search engine.
 //!
-//! The walk and per-file scan live in [`search_in_folder`]; the pure helpers
+//! The walk and per-file scan live in [`search_in_folder_cancellable`]; the pure helpers
 //! [`match_line_prepared`], [`is_binary`], and [`is_word_char`] are split out
 //! so they can be unit-tested without any filesystem (via the `match_line`
 //! test wrapper, which folds the needle the way a real search does once). Semantics mirror
@@ -44,6 +44,8 @@ pub struct SearchResults {
     pub files_skipped_binary: usize,
     pub files_skipped_too_large: usize,
     pub files_unreadable: usize,
+    /// The walk stopped early because a newer search superseded this one.
+    pub cancelled: bool,
 }
 
 /// Mirrors `isWordChar` in `ui/search.js`: Unicode letter, number, or
@@ -139,10 +141,24 @@ const LINE_TEXT_MAX_CHARS: usize = 300;
 
 /// Walk `root` recursively, scanning every text file for `query`. See module
 /// docs and the design spec for limits / skip rules.
+#[cfg(test)]
 pub fn search_in_folder(
     root: &Path,
     query: &str,
     opts: SearchOpts,
+) -> Result<SearchResults, String> {
+    search_in_folder_cancellable(root, query, opts, &|| false)
+}
+
+/// [`search_in_folder`] that polls `is_cancelled` before each file and returns
+/// the partial results as soon as it answers true. Typing in the search box
+/// starts a new walk per keystroke; without this the superseded walks kept
+/// reading the whole tree to completion, competing with the one that matters.
+pub fn search_in_folder_cancellable(
+    root: &Path,
+    query: &str,
+    opts: SearchOpts,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<SearchResults, String> {
     if !root.is_dir() {
         return Err(format!("not a directory: {}", root.display()));
@@ -183,6 +199,10 @@ pub fn search_in_folder(
         };
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
+        }
+        if is_cancelled() {
+            results.cancelled = true;
+            break;
         }
         let path = entry.path();
         let metadata = match entry.metadata() {
@@ -453,6 +473,30 @@ mod tests {
         assert!(!paths.iter().any(|p| p.ends_with("b.txt")));
         assert_eq!(res.matches.len(), 3);
         assert!(!res.truncated);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_search_stops_scanning() {
+        let dir = unique_temp_dir();
+        for i in 0..5 {
+            fs::write(dir.join(format!("{i}.md")), "hello\n").unwrap();
+        }
+
+        let checks = std::cell::Cell::new(0);
+        let res = search_in_folder_cancellable(&dir, "hello", SearchOpts::default(), &|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        })
+        .unwrap();
+
+        assert_eq!(res.files_scanned, 2);
+        assert!(res.cancelled);
+
+        let full = search_in_folder(&dir, "hello", SearchOpts::default()).unwrap();
+        assert_eq!(full.files_scanned, 5);
+        assert!(!full.cancelled);
 
         fs::remove_dir_all(&dir).unwrap();
     }

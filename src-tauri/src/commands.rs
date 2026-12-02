@@ -148,15 +148,30 @@ pub fn get_initial_state(
     })
 }
 
-#[tauri::command]
-pub fn list_dir(path: String) -> Result<Vec<tree::TreeEntry>, String> {
-    let p = Path::new(&path);
-    tree::list_directory(p)
+/// Run blocking work (disk, subprocesses, rendering) on the blocking pool.
+///
+/// A non-`async` Tauri command runs on the main thread, where it freezes every
+/// window until it returns. The commands whose cost grows with the project
+/// (git status, folder search, rendering a large file) go through here so the
+/// UI keeps painting and responding while they run.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn git_status(path: String) -> Result<git::GitStatusReport, String> {
-    git::status(Path::new(&path))
+pub async fn list_dir(path: String) -> Result<Vec<tree::TreeEntry>, String> {
+    blocking(move || tree::list_directory(Path::new(&path))).await
+}
+
+#[tauri::command]
+pub async fn git_status(path: String) -> Result<git::GitStatusReport, String> {
+    blocking(move || git::status(Path::new(&path))).await
 }
 
 /// Sets the directories whose listings the sidebar is currently showing (the
@@ -223,7 +238,16 @@ fn stable_stamp(before: Option<String>, after: Option<String>) -> Option<String>
 /// point being to skip the comrak/syntect pass and the HTML round-trip when a
 /// tab is revisited unchanged.
 #[tauri::command]
-pub fn render_file(
+pub async fn render_file(
+    path: String,
+    theme: Option<String>,
+    raw: Option<bool>,
+    stamp: Option<String>,
+) -> Result<RenderedFile, String> {
+    blocking(move || render_file_sync(path, theme, raw, stamp)).await
+}
+
+fn render_file_sync(
     path: String,
     theme: Option<String>,
     raw: Option<bool>,
@@ -273,7 +297,15 @@ pub fn render_file(
 /// Render an in-memory editor buffer (NOT disk) for the split editor's live
 /// preview. There is no raw mode — the editor itself is the source view.
 #[tauri::command]
-pub fn render_preview(
+pub async fn render_preview(
+    source: String,
+    path: String,
+    theme: Option<String>,
+) -> Result<String, String> {
+    blocking(move || render_preview_sync(source, path, theme)).await
+}
+
+fn render_preview_sync(
     source: String,
     path: String,
     theme: Option<String>,
@@ -1169,22 +1201,37 @@ pub fn mcp_review_result(
 }
 
 #[tauri::command]
-pub fn search_in_folder(
+pub async fn search_in_folder(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
     root: String,
     query: String,
     case_sensitive: bool,
     whole_word: bool,
     respect_gitignore: bool,
 ) -> Result<search::SearchResults, String> {
-    search::search_in_folder(
-        Path::new(&root),
-        &query,
-        search::SearchOpts {
-            case_sensitive,
-            whole_word,
-            respect_gitignore,
-        },
-    )
+    use std::sync::atomic::Ordering;
+    let counter = state
+        .search_generations
+        .lock()
+        .map_err(|_| "search state poisoned".to_string())?
+        .entry(window.label().to_string())
+        .or_default()
+        .clone();
+    let generation = counter.fetch_add(1, Ordering::SeqCst) + 1;
+    blocking(move || {
+        search::search_in_folder_cancellable(
+            Path::new(&root),
+            &query,
+            search::SearchOpts {
+                case_sensitive,
+                whole_word,
+                respect_gitignore,
+            },
+            &|| counter.load(Ordering::SeqCst) != generation,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1673,7 +1720,7 @@ mod tests {
 
     #[test]
     fn render_preview_uses_markdown_for_md_paths() {
-        let html = render_preview("# Hi".to_string(), "/x/note.md".to_string(), None).unwrap();
+        let html = render_preview_sync("# Hi".to_string(), "/x/note.md".to_string(), None).unwrap();
         assert!(
             html.contains("<h1"),
             "expected markdown render, got: {html}"
@@ -1682,7 +1729,8 @@ mod tests {
 
     #[test]
     fn render_preview_uses_plain_for_txt_paths() {
-        let html = render_preview("# Hi".to_string(), "/x/note.txt".to_string(), None).unwrap();
+        let html =
+            render_preview_sync("# Hi".to_string(), "/x/note.txt".to_string(), None).unwrap();
         assert!(
             !html.contains("<h1"),
             "plain text must not become an h1: {html}"
@@ -1743,7 +1791,7 @@ mod tests {
         let f = dir.join("a.md");
         std::fs::write(&f, b"# Hi").unwrap();
 
-        let out = render_file(f.to_string_lossy().into_owned(), None, None, None).unwrap();
+        let out = render_file_sync(f.to_string_lossy().into_owned(), None, None, None).unwrap();
         assert!(out.html.unwrap().contains("<h1"));
         assert!(out.stamp.is_some());
 
@@ -1758,8 +1806,8 @@ mod tests {
         std::fs::write(&f, b"# Hi").unwrap();
         let path = f.to_string_lossy().into_owned();
 
-        let first = render_file(path.clone(), None, None, None).unwrap();
-        let second = render_file(path, None, None, first.stamp.clone()).unwrap();
+        let first = render_file_sync(path.clone(), None, None, None).unwrap();
+        let second = render_file_sync(path, None, None, first.stamp.clone()).unwrap();
 
         assert!(second.html.is_none(), "unchanged file should not re-render");
         assert_eq!(second.stamp, first.stamp);
@@ -1775,9 +1823,9 @@ mod tests {
         std::fs::write(&f, b"# Hi").unwrap();
         let path = f.to_string_lossy().into_owned();
 
-        let first = render_file(path.clone(), None, None, None).unwrap();
+        let first = render_file_sync(path.clone(), None, None, None).unwrap();
         std::fs::write(&f, b"# Different heading").unwrap();
-        let second = render_file(path, None, None, first.stamp.clone()).unwrap();
+        let second = render_file_sync(path, None, None, first.stamp.clone()).unwrap();
 
         assert!(second.html.unwrap().contains("Different heading"));
         assert_ne!(second.stamp, first.stamp);
@@ -1799,7 +1847,7 @@ mod tests {
         s.write_string(1, 0, "Bolt").unwrap();
         std::fs::write(&f, wb.save_to_buffer().unwrap()).unwrap();
 
-        let out = render_file(f.to_string_lossy().into_owned(), None, None, None).unwrap();
+        let out = render_file_sync(f.to_string_lossy().into_owned(), None, None, None).unwrap();
         let html = out.html.unwrap();
         assert!(html.contains("<h2>Data</h2>"), "{html}");
         assert!(html.contains("<th>Item</th>"), "{html}");
@@ -1863,6 +1911,6 @@ pub fn show_integration_window(app: AppHandle, window: tauri::WebviewWindow) {
 }
 
 #[tauri::command]
-pub fn read_model(path: String) -> Result<tauri::ipc::Response, String> {
-    model::read_model_bytes(Path::new(&path)).map(tauri::ipc::Response::new)
+pub async fn read_model(path: String) -> Result<tauri::ipc::Response, String> {
+    blocking(move || model::read_model_bytes(Path::new(&path)).map(tauri::ipc::Response::new)).await
 }

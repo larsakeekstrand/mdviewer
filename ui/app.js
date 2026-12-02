@@ -28,6 +28,7 @@ import {
   themeButtonFace,
 } from "./theme.js";
 import { anyDirty, themeFromStorageEvent } from "./windowscope.js";
+import { serialize, latestOnly, coalesce } from "./serialize.js";
 import {
   MARKDOWN_EXT,
   viewKind,
@@ -73,6 +74,10 @@ import {
 // Uses Tauri v2 IPC; window.__TAURI__ is injected because tauri.conf.json sets withGlobalTauri.
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
+// render_file / render_preview run on a backend thread pool, so two in flight
+// could finish out of order and paint a superseded document last. Queueing
+// them keeps replies in request order, as when they ran on the main thread.
+const invokeRender = serialize((cmd, args) => invoke(cmd, args));
 const { emitTo } = window.__TAURI__.event;
 // Window-scoped: the global event.listen() defaults to target Any and would
 // also receive events the backend emit_to's at OTHER windows.
@@ -666,14 +671,20 @@ function applyGitDecorations(scope = tree) {
   }
 }
 
+const gitStatusSeq = latestOnly();
+
 async function refreshGitStatus() {
   if (!treeRoot) return;
+  const token = gitStatusSeq.next();
+  const root = treeRoot;
   try {
-    const report = await invoke("git_status", { path: treeRoot });
+    const report = await invoke("git_status", { path: root });
+    if (!gitStatusSeq.isCurrent(token) || root !== treeRoot) return;
     gitRepoRoot = report.repo_root;
     gitEntries = report.entries || Object.create(null);
     gitDirStatus = buildDirStatuses(gitEntries);
   } catch (e) {
+    if (!gitStatusSeq.isCurrent(token) || root !== treeRoot) return;
     // Not in a repo, git unavailable, or another transient error. Treat as
     // "no decorations" rather than surfacing — git status is a nice-to-have.
     console.debug("git_status skipped:", e);
@@ -719,8 +730,11 @@ function scheduleGitRefresh() {
 /* ---- Tree ---- */
 
 async function renderRoot() {
+  const root = treeRoot;
   tree.replaceChildren();
-  const children = await listDir(treeRoot);
+  const children = await listDir(root);
+  if (root !== treeRoot) return;
+  tree.replaceChildren();
   for (const entry of children) {
     tree.appendChild(makeNode(entry, 1));
   }
@@ -757,9 +771,16 @@ function depthOf(li) {
  *  place, so files added/removed/renamed by other apps appear without a
  *  restart. Reconciling reuses existing rows (preserving expanded subtrees,
  *  selection, and scroll) and only touches what actually changed. */
-async function refreshTree() {
+/** Overlapping refreshes (a burst of tree-changed events, or a file op's own
+ *  refresh racing one) collapse into the running pass plus one trailing pass,
+ *  so two passes never reconcile the same folders with interleaved listings. */
+const refreshTree = coalesce(refreshTreeOnce);
+
+async function refreshTreeOnce() {
   if (!treeRoot) return;
-  await refreshOneDir(treeRoot, tree, 1);
+  const root = treeRoot;
+  await refreshOneDir(treeRoot, tree, 1, root);
+  if (root !== treeRoot) return;
   // Snapshot after the root reconcile so vanished top-level folders are gone;
   // the static NodeList is safe to iterate while nested reconciles mutate it,
   // and tree.contains() skips any row a parent refresh has since removed.
@@ -768,13 +789,14 @@ async function refreshTree() {
     const row = li.querySelector(":scope > .row");
     const ul = li.querySelector(":scope > ul");
     if (!row || !row.classList.contains("open") || !ul) continue;
-    await refreshOneDir(li.dataset.path, ul, depthOf(li) + 1);
+    await refreshOneDir(li.dataset.path, ul, depthOf(li) + 1, root);
+    if (root !== treeRoot) return;
   }
   applyGitDecorations();
   updateTreeWatch();
 }
 
-async function refreshOneDir(path, container, depth) {
+async function refreshOneDir(path, container, depth, root) {
   childCache.delete(path);
   let entries;
   try {
@@ -785,6 +807,9 @@ async function refreshOneDir(path, container, depth) {
     console.debug("tree refresh skipped:", path, e);
     return;
   }
+  // The root switched mid-refresh: this listing belongs to the old tree, and
+  // reconciling it into the new one would mix the two.
+  if (root !== treeRoot) return;
   reconcileChildren(container, entries, depth);
 }
 
@@ -1382,7 +1407,7 @@ async function validateRestored(t, stamp) {
   try {
     let result;
     try {
-      result = await invoke("render_file", { path, theme, raw, stamp });
+      result = await invokeRender("render_file", { path, theme, raw, stamp });
     } catch (e) {
       // The retained nodes are still the last known-good render; keep them on
       // screen rather than blanking the preview the way a cold failure does.
@@ -1768,7 +1793,7 @@ async function renderFromEditor(t, { scrollLock = true, forceMermaid = false } =
   if (!cm || !t.editing) return;
   let html;
   try {
-    html = await invoke("render_preview", {
+    html = await invokeRender("render_preview", {
       source: cm.getValue(),
       path: t.path,
       theme: currentTheme,
@@ -1953,7 +1978,7 @@ async function renderActive({ scrollLock = true, forceMermaid = false, scrollTo 
   const cached = renderCache.get(t.path, currentTheme, t.raw);
   let result;
   try {
-    result = await invoke("render_file", {
+    result = await invokeRender("render_file", {
       path: t.path,
       theme: currentTheme,
       raw: t.raw,
@@ -1962,7 +1987,7 @@ async function renderActive({ scrollLock = true, forceMermaid = false, scrollTo 
     if (result.html == null && !cached) {
       // "Unchanged" with nothing to reuse can't happen (we only send a stamp
       // we hold HTML for), but painting nothing would blank the document.
-      result = await invoke("render_file", {
+      result = await invokeRender("render_file", {
         path: t.path,
         theme: currentTheme,
         raw: t.raw,
