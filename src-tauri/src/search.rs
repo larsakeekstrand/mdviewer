@@ -1,7 +1,7 @@
 //! Folder content search engine.
 //!
 //! The walk and per-file scan live in [`search_in_folder_cancellable`]; the pure helpers
-//! [`match_line_prepared`], [`is_binary`], and [`is_word_char`] are split out
+//! [`match_folded`], [`is_binary`], and [`is_word_char`] are split out
 //! so they can be unit-tested without any filesystem (via the `match_line`
 //! test wrapper, which folds the needle the way a real search does once). Semantics mirror
 //! `ui/search.js::findMatches` so the in-document find bar and the folder
@@ -9,6 +9,9 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
+
+use ignore::WalkState;
 
 use serde::Serialize;
 
@@ -89,15 +92,30 @@ fn prepare_needle(query: &str, opts: SearchOpts) -> String {
 }
 
 /// `match_line` with the needle already folded by [`prepare_needle`].
+#[cfg(test)]
 fn match_line_prepared(line: &str, needle: &str, opts: SearchOpts) -> Vec<(usize, usize)> {
+    match_folded(line, &fold(line, opts), needle, opts)
+}
+
+/// The haystack a search compares against: `text` itself, or lowercased.
+fn fold(text: &str, opts: SearchOpts) -> std::borrow::Cow<'_, str> {
+    if opts.case_sensitive {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.to_lowercase())
+    }
+}
+
+/// Find `needle` in `hay` (= `fold(line)`) and return `[start, end)` byte
+/// offsets into `line`, in order and non-overlapping.
+fn match_folded(line: &str, hay: &str, needle: &str, opts: SearchOpts) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
     }
-    let hay: String = if opts.case_sensitive {
-        line.to_string()
-    } else {
-        line.to_lowercase()
-    };
+    // Lowercasing can change a character's byte length ('İ' → "i̇"), and then
+    // hay offsets no longer index `line`. Equal lengths is the common case
+    // (all of ASCII) and needs no mapping.
+    let same_len = hay.len() == line.len();
 
     let mut out = Vec::new();
     let mut from = 0usize;
@@ -107,22 +125,44 @@ fn match_line_prepared(line: &str, needle: &str, opts: SearchOpts) -> Vec<(usize
         let start = from + i;
         let end = start + needle.len();
         let overlap = !first && start < last_end;
-        if !overlap && (!opts.whole_word || is_whole_word(line, start, end)) {
-            // Translate offsets from `hay` (lowercased) back to `line`. ASCII
-            // lowercasing preserves byte positions; Unicode `to_lowercase()`
-            // can change length, but we still use the lowercased offsets to
-            // index into `line` because both halves of the search use the
-            // same offsets the original JS does (the JS does the same trick).
-            // For ASCII text this is exact; for non-ASCII the highlighted
-            // substring may drift — acceptable, the in-document search has
-            // the same property.
-            out.push((start, end));
+        let (ls, le) = if same_len {
+            (start, end)
+        } else {
+            (
+                line_offset(line, start, false),
+                line_offset(line, end, true),
+            )
+        };
+        let on_boundaries = line.is_char_boundary(ls) && line.is_char_boundary(le);
+        if !overlap && on_boundaries && (!opts.whole_word || is_whole_word(line, ls, le)) {
+            out.push((ls, le));
             last_end = end;
             first = false;
         }
-        from = start + 1;
+        // Step over the whole first character of the match: `start + 1` lands
+        // inside a multi-byte character and slicing there panics.
+        from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
     }
     out
+}
+
+/// Map a byte offset in `line.to_lowercase()` back to `line`. An offset inside
+/// the lowercased form of one character maps to that character's start, or
+/// with `round_up` to its end, so a match covers whole characters.
+fn line_offset(line: &str, folded: usize, round_up: bool) -> usize {
+    let mut at = 0usize;
+    for (byte, c) in line.char_indices() {
+        let width: usize = c.to_lowercase().map(char::len_utf8).sum();
+        if folded < at + width {
+            return if round_up && folded > at {
+                byte + c.len_utf8()
+            } else {
+                byte
+            };
+        }
+        at += width;
+    }
+    line.len()
 }
 
 fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
@@ -154,17 +194,17 @@ pub fn search_in_folder(
 /// the partial results as soon as it answers true. Typing in the search box
 /// starts a new walk per keystroke; without this the superseded walks kept
 /// reading the whole tree to completion, competing with the one that matters.
+/// Matches come back sorted by path, then line, then column.
 pub fn search_in_folder_cancellable(
     root: &Path,
     query: &str,
     opts: SearchOpts,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<SearchResults, String> {
     if !root.is_dir() {
         return Err(format!("not a directory: {}", root.display()));
     }
 
-    let mut results = SearchResults::default();
     let needle = prepare_needle(query, opts);
 
     let mut builder = ignore::WalkBuilder::new(root);
@@ -189,105 +229,137 @@ pub fn search_in_folder_cancellable(
             .parents(true);
     }
 
-    'outer: for entry in builder.build() {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => {
-                results.files_unreadable += 1;
-                continue;
+    // Reading files is the cost of a search: opening and reading each one is
+    // syscall-bound, and a single thread ran no faster than `cat` over the
+    // same tree. The parallel walker overlaps those reads across threads.
+    let results = Mutex::new(SearchResults::default());
+    builder.threads(0).build_parallel().run(|| {
+        let results = &results;
+        let needle = needle.as_str();
+        Box::new(move |entry| {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => {
+                    results.lock().unwrap().files_unreadable += 1;
+                    return WalkState::Continue;
+                }
+            };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                return WalkState::Continue;
             }
-        };
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
-        if is_cancelled() {
-            results.cancelled = true;
-            break;
-        }
-        let path = entry.path();
-        let metadata = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => {
-                results.files_unreadable += 1;
-                continue;
+            if is_cancelled() {
+                results.lock().unwrap().cancelled = true;
+                return WalkState::Quit;
             }
-        };
-        if metadata.len() > PER_FILE_SIZE_CAP {
-            results.files_skipped_too_large += 1;
-            continue;
-        }
-        // Read only the sniff window first. A binary is then rejected having
-        // touched 8 KB instead of its whole (up to 10 MB) length, which is the
-        // difference between skipping a file and paying to load it.
-        let mut file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(_) => {
-                results.files_unreadable += 1;
-                continue;
+            let outcome = scan_file(entry.path(), needle, opts);
+            let mut r = results.lock().unwrap();
+            if r.truncated {
+                return WalkState::Quit;
             }
-        };
-        let mut bytes = Vec::with_capacity(metadata.len().min(BINARY_SNIFF_BYTES as u64) as usize);
-        if (&mut file)
-            .take(BINARY_SNIFF_BYTES as u64)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            results.files_unreadable += 1;
-            continue;
-        }
-        if is_binary(&bytes) {
-            results.files_skipped_binary += 1;
-            continue;
-        }
-        if file.read_to_end(&mut bytes).is_err() {
-            results.files_unreadable += 1;
-            continue;
-        }
-        let contents = match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                // Invalid UTF-8: treat as binary for this feature.
-                results.files_skipped_binary += 1;
-                continue;
+            match outcome {
+                Scan::Unreadable => r.files_unreadable += 1,
+                Scan::TooLarge => r.files_skipped_too_large += 1,
+                Scan::Binary => r.files_skipped_binary += 1,
+                Scan::Text(found) => {
+                    r.files_scanned += 1;
+                    let room = TOTAL_MATCH_CAP - r.matches.len();
+                    if found.len() > room {
+                        r.truncated = true;
+                    }
+                    r.matches.extend(found.into_iter().take(room));
+                    if r.matches.len() >= TOTAL_MATCH_CAP {
+                        r.truncated = true;
+                        return WalkState::Quit;
+                    }
+                }
             }
-        };
-        results.files_scanned += 1;
+            if r.cancelled {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
 
-        let path_str = path.to_string_lossy().into_owned();
-        let mut per_file = 0usize;
-        for (line_idx, line) in contents.split('\n').enumerate() {
-            if per_file >= PER_FILE_MATCH_CAP {
-                break;
-            }
-            let spans = match_line_prepared(line, &needle, opts);
-            if spans.is_empty() {
-                continue;
-            }
-            for (start, end) in spans {
-                if results.matches.len() >= TOTAL_MATCH_CAP {
-                    results.truncated = true;
-                    break 'outer;
-                }
-                let column = line[..start].chars().count() as u32 + 1;
-                let (display, display_start, display_end) =
-                    truncate_around(line, start, end, LINE_TEXT_MAX_CHARS);
-                results.matches.push(Match {
-                    path: path_str.clone(),
-                    line: (line_idx as u32) + 1,
-                    column,
-                    line_text: display,
-                    match_start: display_start as u32,
-                    match_end: display_end as u32,
-                });
-                per_file += 1;
-                if per_file >= PER_FILE_MATCH_CAP {
-                    break;
-                }
+    let mut results = results.into_inner().unwrap();
+    // Threads finish files in no particular order; present them by path.
+    results
+        .matches
+        .sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
+    Ok(results)
+}
+
+/// What scanning one file produced.
+enum Scan {
+    Unreadable,
+    TooLarge,
+    Binary,
+    /// A text file, with its matches (at most `PER_FILE_MATCH_CAP`).
+    Text(Vec<Match>),
+}
+
+fn scan_file(path: &Path, needle: &str, opts: SearchOpts) -> Scan {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Scan::Unreadable;
+    };
+    if metadata.len() > PER_FILE_SIZE_CAP {
+        return Scan::TooLarge;
+    }
+    // Read only the sniff window first. A binary is then rejected having
+    // touched 8 KB instead of its whole (up to 10 MB) length, which is the
+    // difference between skipping a file and paying to load it.
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Scan::Unreadable;
+    };
+    let mut bytes = Vec::with_capacity(metadata.len().min(BINARY_SNIFF_BYTES as u64) as usize);
+    if (&mut file)
+        .take(BINARY_SNIFF_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Scan::Unreadable;
+    }
+    if is_binary(&bytes) {
+        return Scan::Binary;
+    }
+    if file.read_to_end(&mut bytes).is_err() {
+        return Scan::Unreadable;
+    }
+    // Invalid UTF-8: treat as binary for this feature.
+    let Ok(contents) = String::from_utf8(bytes) else {
+        return Scan::Binary;
+    };
+
+    // Fold the whole file once and rule it out with one scan before splitting
+    // it into lines. Lowercasing never adds or removes a '\n', so the folded
+    // lines pair up with the original ones.
+    let folded = fold(&contents, opts);
+    if needle.is_empty() || !folded.contains(needle) {
+        return Scan::Text(Vec::new());
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    let mut found = Vec::new();
+    'lines: for (line_idx, (line, hay)) in contents.split('\n').zip(folded.split('\n')).enumerate()
+    {
+        for (start, end) in match_folded(line, hay, needle, opts) {
+            let column = line[..start].chars().count() as u32 + 1;
+            let (display, display_start, display_end) =
+                truncate_around(line, start, end, LINE_TEXT_MAX_CHARS);
+            found.push(Match {
+                path: path_str.clone(),
+                line: (line_idx as u32) + 1,
+                column,
+                line_text: display,
+                match_start: display_start as u32,
+                match_end: display_end as u32,
+            });
+            if found.len() >= PER_FILE_MATCH_CAP {
+                break 'lines;
             }
         }
     }
-
-    Ok(results)
+    Scan::Text(found)
 }
 
 /// Centre an excerpt of `line` on `[start, end)` so the displayed substring is
@@ -343,6 +415,41 @@ mod tests {
             whole_word: ww,
             respect_gitignore: false,
         }
+    }
+
+    #[test]
+    fn match_line_steps_over_multibyte_matches_without_panicking() {
+        assert_eq!(
+            match_line("éé é", "é", opts(true, false)),
+            vec![(0, 2), (2, 4), (5, 7)]
+        );
+    }
+
+    #[test]
+    fn match_line_survives_lowercasing_that_changes_byte_length() {
+        // 'İ' (2 bytes) lowercases to "i̇" (3 bytes), shifting every later
+        // offset in the folded text. A match must never be reported at an
+        // offset that would split a character of the original line.
+        let line = "İİİ abc é";
+        for (start, end) in match_line(line, "é", opts(false, false))
+            .into_iter()
+            .chain(match_line(line, "abc", opts(false, true)))
+        {
+            assert!(line.is_char_boundary(start) && line.is_char_boundary(end));
+            assert!(end <= line.len());
+        }
+    }
+
+    #[test]
+    fn search_folds_case_across_lines_like_per_line_folding() {
+        let dir = unique_temp_dir();
+        fs::write(dir.join("g.md"), "ΟΔΟΣ\nΣΑΣ ΟΔΟΣ\nnothing\nodos ΟΔΟΣ\n").unwrap();
+
+        let res = search_in_folder(&dir, "οδος", SearchOpts::default()).unwrap();
+        let hits: Vec<(u32, u32)> = res.matches.iter().map(|m| (m.line, m.column)).collect();
+        assert_eq!(hits, vec![(1, 1), (2, 5), (4, 6)]);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -478,16 +585,38 @@ mod tests {
     }
 
     #[test]
+    fn search_returns_matches_sorted_by_path_then_line() {
+        let dir = unique_temp_dir();
+        for name in ["c.md", "a.md", "b.md"] {
+            fs::write(dir.join(name), "x hit\nhit\n").unwrap();
+        }
+        fs::create_dir(dir.join("a")).unwrap();
+        fs::write(dir.join("a").join("z.md"), "hit\n").unwrap();
+
+        let res = search_in_folder(&dir, "hit", SearchOpts::default()).unwrap();
+        let got: Vec<(String, u32)> = res
+            .matches
+            .iter()
+            .map(|m| (m.path.clone(), m.line))
+            .collect();
+        let mut sorted = got.clone();
+        sorted.sort();
+        assert_eq!(got, sorted);
+        assert_eq!(got.len(), 7);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn cancelled_search_stops_scanning() {
         let dir = unique_temp_dir();
         for i in 0..5 {
             fs::write(dir.join(format!("{i}.md")), "hello\n").unwrap();
         }
 
-        let checks = std::cell::Cell::new(0);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
         let res = search_in_folder_cancellable(&dir, "hello", SearchOpts::default(), &|| {
-            checks.set(checks.get() + 1);
-            checks.get() > 2
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2
         })
         .unwrap();
 

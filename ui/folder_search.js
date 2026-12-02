@@ -31,7 +31,7 @@ export function derivePanelState({ query, results, error, busy }) {
   return { kind: "results", groups: groupResults(results.matches), footer };
 }
 
-/** Group flat matches by `path`, preserving the walker order. */
+/** Group flat matches by `path`, keeping the backend's order (sorted by path). */
 export function groupResults(matches) {
   const order = [];
   const map = new Map();
