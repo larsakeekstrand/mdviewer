@@ -92,7 +92,7 @@ jobs:
     name: Build macOS (aarch64)
     needs: [meta, prepare-beta]
     if: ${{ always() && needs.meta.result == 'success' && needs.prepare-beta.result != 'failure' }}
-    runs-on: macos-14
+    runs-on: macos-15
     outputs:
       changelog: ${{ steps.changelog.outputs.value }}
     steps:
