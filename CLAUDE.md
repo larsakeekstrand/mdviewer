@@ -724,8 +724,9 @@ Windows-specific gotchas:
 - **A non-`async` `#[tauri::command] fn` runs on the MAIN thread** and freezes
   every window until it returns. Anything whose cost grows with the project or
   the file (`git_status`, `search_in_folder`, `list_dir`, `render_file`,
-  `render_preview`, `read_model`) is an `async fn` that hands its body to
-  `commands::blocking` (`spawn_blocking`). The catch: replies can then arrive
+  `render_preview`, `read_model`, `integration_status`) is an `async fn` that
+  hands its body to `commands::blocking` (`spawn_blocking`). The catch:
+  replies can then arrive
   out of order, which the main thread used to rule out. So `render_file` /
   `render_preview` go through the FIFO `invokeRender` queue in `app.js`
   (`ui/serialize.js`), `refreshGitStatus` keeps only the newest reply,

@@ -694,16 +694,24 @@ async function refreshGitStatus() {
 
 /** Show/hide the first-run integration nudge. Cheap and idempotent: a global
  *  localStorage dismissal or a non-git folder short-circuits before any IPC. */
+// Roots known to have the hook or MCP server installed. The nudge can never
+// show for them again, so they skip re-reading both config files on every git
+// refresh (which runs after every file and tree change).
+const integratedRoots = new Set();
+
 async function maybeShowIntegrationNudge() {
   const dismissed = !!localStorage.getItem(INTEGRATION_NUDGE_KEY);
   const isGitRepo = !!gitRepoRoot;
-  let hook = false;
+  const root = treeRoot;
+  let hook = integratedRoots.has(root);
   let mcp = false;
-  if (isGitRepo && !dismissed) {
+  if (isGitRepo && !dismissed && !hook) {
     try {
       const s = await invoke("integration_status");
+      if (root !== treeRoot) return; // the root's own refresh re-evaluates
       hook = s.hook;
       mcp = s.mcp;
+      if (hook || mcp) integratedRoots.add(root);
     } catch (e) {
       console.debug("integration_status failed", e);
       return;

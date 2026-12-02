@@ -1126,36 +1126,38 @@ pub struct IntegrationStatus {
 }
 
 #[tauri::command]
-pub fn integration_status(
+pub async fn integration_status(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
-) -> IntegrationStatus {
-    let Ok(reg) = state.windows.lock() else {
-        return IntegrationStatus {
-            hook: false,
-            mcp: false,
-            root: None,
-        };
+) -> Result<IntegrationStatus, String> {
+    let none = IntegrationStatus {
+        hook: false,
+        mcp: false,
+        root: None,
     };
-    let Ok(root) = owner_root(&reg, window.label()) else {
-        return IntegrationStatus {
-            hook: false,
-            mcp: false,
-            root: None,
+    let root = {
+        let Ok(reg) = state.windows.lock() else {
+            return Ok(none);
         };
+        match owner_root(&reg, window.label()) {
+            Ok(root) => root,
+            Err(_) => return Ok(none),
+        }
     };
-    drop(reg);
-    let hook = read_json_file(&root.join(".claude").join("settings.local.json"))
-        .map(|v| crate::claude_hook::hook_installed(&v))
-        .unwrap_or(false);
-    let mcp = read_json_file(&root.join(".mcp.json"))
-        .map(|v| crate::mcp::mcp_installed(&v))
-        .unwrap_or(false);
-    IntegrationStatus {
-        hook,
-        mcp,
-        root: Some(root.to_string_lossy().into_owned()),
-    }
+    blocking(move || {
+        let hook = read_json_file(&root.join(".claude").join("settings.local.json"))
+            .map(|v| crate::claude_hook::hook_installed(&v))
+            .unwrap_or(false);
+        let mcp = read_json_file(&root.join(".mcp.json"))
+            .map(|v| crate::mcp::mcp_installed(&v))
+            .unwrap_or(false);
+        Ok(IntegrationStatus {
+            hook,
+            mcp,
+            root: Some(root.to_string_lossy().into_owned()),
+        })
+    })
+    .await
 }
 
 /// Read + parse a JSON file, returning None for missing/empty/unparseable.
