@@ -740,12 +740,21 @@ async function renderRoot() {
 
 /** Tell the backend which directories to watch for live tree updates: the
  *  root plus every currently-expanded folder. Re-sent whenever the visible
- *  set changes. Best-effort — a failure just means the tree won't auto-refresh
- *  until the next change to the visible set. */
+ *  set changes, and skipped when it hasn't: the backend rebuilds every watch
+ *  on each call, and a refresh after every tree-changed event used to do that
+ *  even though the set was the same. Best-effort — a failure just means the
+ *  tree won't auto-refresh until the next change to the visible set. */
+let watchedDirsKey = null;
+
 function updateTreeWatch() {
-  invoke("watch_tree", { dirs: visibleDirs() }).catch((e) =>
-    console.error("watch_tree failed", e),
-  );
+  const dirs = visibleDirs();
+  const key = dirs.join("\0");
+  if (key === watchedDirsKey) return;
+  watchedDirsKey = key;
+  invoke("watch_tree", { dirs }).catch((e) => {
+    if (watchedDirsKey === key) watchedDirsKey = null;
+    console.error("watch_tree failed", e);
+  });
 }
 
 /** Root plus every expanded folder currently rendered in the tree. */
@@ -766,8 +775,9 @@ function depthOf(li) {
 /** Re-read the root and every expanded folder and reconcile each listing in
  *  place, so files added/removed/renamed by other apps appear without a
  *  restart. Reconciling reuses existing rows (preserving expanded subtrees,
- *  selection, and scroll) and only touches what actually changed. */
-/** Overlapping refreshes (a burst of tree-changed events, or a file op's own
+ *  selection, and scroll) and only touches what actually changed.
+ *
+ *  Overlapping refreshes (a burst of tree-changed events, or a file op's own
  *  refresh racing one) collapse into the running pass plus one trailing pass,
  *  so two passes never reconcile the same folders with interleaved listings. */
 const refreshTree = coalesce(refreshTreeOnce);
@@ -775,38 +785,38 @@ const refreshTree = coalesce(refreshTreeOnce);
 async function refreshTreeOnce() {
   if (!treeRoot) return;
   const root = treeRoot;
-  await refreshOneDir(treeRoot, tree, 1, root);
-  if (root !== treeRoot) return;
-  // Snapshot after the root reconcile so vanished top-level folders are gone;
-  // the static NodeList is safe to iterate while nested reconciles mutate it,
-  // and tree.contains() skips any row a parent refresh has since removed.
+  const folders = [{ path: root, container: tree, depth: 1, li: null }];
   for (const li of tree.querySelectorAll('li[data-is-dir="1"]')) {
-    if (!tree.contains(li)) continue;
     const row = li.querySelector(":scope > .row");
     const ul = li.querySelector(":scope > ul");
     if (!row || !row.classList.contains("open") || !ul) continue;
-    await refreshOneDir(li.dataset.path, ul, depthOf(li) + 1, root);
-    if (root !== treeRoot) return;
+    folders.push({ path: li.dataset.path, container: ul, depth: depthOf(li) + 1, li });
   }
+  // List every folder at once rather than one round trip after another; the
+  // backend reads them in parallel off the main thread.
+  const listings = await Promise.all(
+    folders.map((f) => {
+      childCache.delete(f.path);
+      return listDir(f.path).catch((e) => {
+        // Folder vanished or unreadable; its row (if any) is dropped when its
+        // parent reconciles, so there's nothing to update here.
+        console.debug("tree refresh skipped:", f.path, e);
+        return null;
+      });
+    }),
+  );
+  // The root switched mid-refresh: these listings belong to the old tree, and
+  // reconciling them into the new one would mix the two.
+  if (root !== treeRoot) return;
+  // Document order puts parents first, so a folder whose parent's reconcile
+  // just removed it (or that was collapsed during the await) is skipped.
+  folders.forEach((f, i) => {
+    if (!listings[i]) return;
+    if (f.li && (!tree.contains(f.li) || !f.container.isConnected)) return;
+    reconcileChildren(f.container, listings[i], f.depth);
+  });
   applyGitDecorations();
   updateTreeWatch();
-}
-
-async function refreshOneDir(path, container, depth, root) {
-  childCache.delete(path);
-  let entries;
-  try {
-    entries = await listDir(path);
-  } catch (e) {
-    // Folder vanished or unreadable; its row (if any) is dropped when its
-    // parent reconciles, so there's nothing to update here.
-    console.debug("tree refresh skipped:", path, e);
-    return;
-  }
-  // The root switched mid-refresh: this listing belongs to the old tree, and
-  // reconciling it into the new one would mix the two.
-  if (root !== treeRoot) return;
-  reconcileChildren(container, entries, depth);
 }
 
 /** Update a rendered <ul> (root or a folder's) in place to match `entries`:
