@@ -118,12 +118,79 @@ impl TreeWatcherSlot {
     }
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
+/// True when an event `path` refers to the watched file. `watched` is already
+/// canonical (see `watch_file`), so only the event side is ever resolved.
+fn paths_match(path: &Path, watched: &Path) -> bool {
+    if path == watched {
         return true;
     }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a.file_name() == b.file_name() && a.parent() == b.parent(),
+    let (Some(name), Some(want)) = (path.file_name(), watched.file_name()) else {
+        return false;
+    };
+    // The parent directory is watched, so in a busy folder most events are for
+    // other files. Rule those out by name without touching the disk. Case is
+    // ignored because macOS volumes usually are case-insensitive; non-ASCII
+    // names still go to disk, since they may differ only in Unicode
+    // normalization.
+    if name.is_ascii() && want.is_ascii() && !name.eq_ignore_ascii_case(want) {
+        return false;
+    }
+    match path.canonicalize() {
+        Ok(canonical) => canonical == watched,
+        Err(_) => name == want && path.parent() == watched.parent(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mdviewer_watch_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn same_path_matches() {
+        let p = Path::new("/nowhere/doc.md");
+        assert!(paths_match(p, p));
+    }
+
+    #[test]
+    fn another_file_in_the_directory_does_not_match() {
+        assert!(!paths_match(
+            Path::new("/nowhere/other.md"),
+            Path::new("/nowhere/doc.md")
+        ));
+    }
+
+    #[test]
+    fn a_vanished_path_with_the_same_name_and_parent_matches() {
+        let dir = temp_dir("vanished");
+        let watched = dir.join("doc.md");
+        assert!(paths_match(&dir.join("doc.md"), &watched));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_symlinked_directory_matches_its_target() {
+        let dir = temp_dir("symlink");
+        fs::create_dir(dir.join("real")).unwrap();
+        fs::write(dir.join("real").join("doc.md"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let watched = dir.join("real").join("doc.md");
+        assert!(paths_match(&dir.join("link").join("doc.md"), &watched));
+        assert!(!paths_match(&dir.join("link").join("nope.md"), &watched));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
