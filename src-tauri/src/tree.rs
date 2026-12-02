@@ -32,11 +32,9 @@ pub fn list_directory(dir: &Path) -> Result<Vec<TreeEntry>, String> {
         })
         .collect();
 
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
+    // Lowercase each name once, not twice per comparison: a folder of n
+    // entries made ~2·n·log n String allocations sorting with `sort_by`.
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
     Ok(entries)
 }
