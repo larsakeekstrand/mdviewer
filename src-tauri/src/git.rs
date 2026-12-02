@@ -26,13 +26,20 @@ pub fn status(dir: &Path) -> Result<GitStatusReport, String> {
         None => return Ok(GitStatusReport::default()),
     };
 
+    // `normal` reports a wholly untracked folder once (`gen/`) instead of once
+    // per file inside it, and the `.` pathspec keeps a subfolder of a large
+    // repo from reporting the rest of it. The tree only shows `dir`'s subtree,
+    // and the frontend badges files under an untracked folder from that one
+    // entry (`rowStatus` in ui/gitstatus.js).
     let output = hardened_git(dir)
         .args([
             "status",
             "--porcelain=v1",
             "-z",
-            "--untracked-files=all",
+            "--untracked-files=normal",
             "--no-renames",
+            "--",
+            ".",
         ])
         .output()
         .map_err(|e| format!("failed to run git status: {e}"))?;
@@ -99,6 +106,7 @@ pub(crate) fn git_toplevel(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Parse `git status --porcelain=v1 -z` output into absolute-path → code pairs.
+/// A wholly untracked folder appears once, keyed by the folder's path.
 ///
 /// Each record is `XY SP path NUL`. With `--no-renames` we never need to consume
 /// a paired original path, so the parse stays a straight forward NUL-split.
@@ -116,6 +124,8 @@ fn parse_porcelain(bytes: &[u8], repo_root: &Path) -> HashMap<String, String> {
             // git emits raw bytes for non-UTF8 paths; we don't try to display them.
             Err(_) => continue,
         };
+        // A collapsed untracked folder ends in `/`; key it by its own path.
+        let rel = rel.strip_suffix('/').unwrap_or(rel);
         let abs = repo_root.join(rel);
         out.insert(abs.to_string_lossy().into_owned(), code);
     }
@@ -205,6 +215,75 @@ mod tests {
         let map = parse_porcelain(&bytes, repo);
         assert_eq!(map.len(), 1);
         assert!(map.contains_key(repo.join("ok.rs").to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn collapsed_untracked_dir_is_keyed_by_its_own_path() {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"?? gen/");
+        bytes.push(0);
+        let repo = Path::new("/r");
+        let map = parse_porcelain(&bytes, repo);
+        let key = repo.join("gen").to_string_lossy().into_owned();
+        assert_eq!(map.get(&key).map(|s| s.as_str()), Some("??"));
+    }
+
+    #[test]
+    fn status_reports_only_the_subtree_and_collapses_untracked_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "mdviewer_git_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let docs = base.join("docs");
+        std::fs::create_dir_all(docs.join("gen").join("deep")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(docs.join("t.md"), "x").unwrap();
+        std::fs::write(base.join("other").join("o.md"), "x").unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&base)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(docs.join("t.md"), "changed").unwrap();
+        std::fs::write(base.join("other").join("o.md"), "changed").unwrap();
+        for i in 0..20 {
+            std::fs::write(docs.join("gen").join("deep").join(format!("{i}.txt")), "u").unwrap();
+        }
+
+        let report = status(&docs).unwrap();
+        let rels: std::collections::BTreeMap<String, String> = report
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                let p = Path::new(k);
+                let rel = p
+                    .strip_prefix(report.repo_root.as_deref().unwrap())
+                    .unwrap();
+                (rel.to_string_lossy().replace('\\', "/"), v.clone())
+            })
+            .collect();
+        let expected: std::collections::BTreeMap<String, String> = [
+            ("docs/t.md".to_string(), " M".to_string()),
+            ("docs/gen".to_string(), "??".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(rels, expected);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

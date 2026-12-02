@@ -45,7 +45,7 @@ import { modeForPath } from "./editor-modes.js";
 import { modelFormat, keepCamera } from "./model.js";
 import { classifyFileChange, isDirty } from "./editor.js";
 import { validateName, treeAncestors } from "./treeops.js";
-import { buildDirStatuses } from "./gitstatus.js";
+import { buildDirStatuses, rowStatus } from "./gitstatus.js";
 import { RenderCache } from "./rendercache.js";
 import {
   DomCache,
@@ -663,11 +663,7 @@ function applyGitDecorations(scope = tree) {
     if (!row) continue;
     const path = li.dataset.path;
     const isDir = li.dataset.isDir === "1";
-    let code = gitEntries[path] || null;
-    if (!code && isDir) {
-      code = gitDirStatus.get(path) || null;
-    }
-    applyBadge(row, code);
+    applyBadge(row, rowStatus(path, isDir, gitEntries, gitDirStatus));
   }
 }
 
