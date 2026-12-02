@@ -3,6 +3,28 @@
 User-facing notes for each release. The release workflow extracts the section
 matching the tag into the GitHub release page and the in-app "What's new" modal.
 
+## [1.25.1] - 2026-12-02
+
+MDViewer stays responsive in large projects.
+
+### Changed
+- **No more freezes while large projects load.** Reading the folder tree,
+  checking git status, searching, and rendering big files now run in the
+  background, so windows keep responding while that work finishes.
+- **Faster folder search.** Search in Folder reads files in parallel and is
+  about three times faster on big trees. Results are always listed in path
+  order, and starting a new search stops the old one.
+- **Lighter git badges.** A folder full of untracked files (a build output, for
+  example) is now checked once instead of once per file, and only the open
+  folder is checked rather than the whole repository. Files inside an untracked
+  folder still show the untracked badge.
+- **Quicker tree refresh.** Expanded folders are re-listed in parallel, and
+  bursts of file changes no longer trigger overlapping refreshes.
+
+### Fixed
+- Searching for text that contains non-English characters (for example
+  accented letters or `İ`) could crash the search. It now finds those matches.
+
 ## [1.25.1-rc.1] - 2026-12-02
 
 Beta: MDViewer stays responsive in large projects.
