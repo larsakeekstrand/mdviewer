@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aggregateDirStatus, buildDirStatuses } from "./gitstatus.js";
+import { aggregateDirStatus, buildDirStatuses, rowStatus } from "./gitstatus.js";
 
 test("aggregateDirStatus returns null for no descendants", () => {
   assert.equal(aggregateDirStatus([]), null);
@@ -72,4 +72,30 @@ test("buildDirStatuses terminates at a filesystem root", () => {
   const dirs = buildDirStatuses({ "/a.md": "??" });
   assert.equal(dirs.get("/"), "??");
   assert.equal(dirs.size, 1);
+});
+
+test("rowStatus prefers the row's own entry", () => {
+  const entries = { "/r/a.md": " M" };
+  assert.equal(rowStatus("/r/a.md", false, entries, buildDirStatuses(entries)), " M");
+});
+
+test("rowStatus gives a directory its rolled-up code", () => {
+  const entries = { "/r/docs/a.md": " M" };
+  assert.equal(rowStatus("/r/docs", true, entries, buildDirStatuses(entries)), " M");
+});
+
+test("rowStatus marks everything under a collapsed untracked folder untracked", () => {
+  const entries = { "/r/gen": "??", "/r/docs/a.md": " M" };
+  const dirs = buildDirStatuses(entries);
+  assert.equal(rowStatus("/r/gen", true, entries, dirs), "??");
+  assert.equal(rowStatus("/r/gen/sub", true, entries, dirs), "??");
+  assert.equal(rowStatus("/r/gen/sub/f.txt", false, entries, dirs), "??");
+  assert.equal(rowStatus("C:\\r\\gen\\f.txt", false, { "C:\\r\\gen": "??" }, new Map()), "??");
+});
+
+test("rowStatus is null for clean rows, including siblings of an untracked folder", () => {
+  const entries = { "/r/gen": "??" };
+  const dirs = buildDirStatuses(entries);
+  assert.equal(rowStatus("/r/general.md", false, entries, dirs), null);
+  assert.equal(rowStatus("/r/docs/b.md", false, entries, dirs), null);
 });

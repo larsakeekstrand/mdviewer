@@ -80,3 +80,27 @@ export function buildDirStatuses(entries) {
   }
   return best;
 }
+
+/** The porcelain code to badge a tree row with, or null for none.
+ *
+ * A row's own entry wins, then (for a directory) its rolled-up code. Failing
+ * both, a row under a wholly untracked folder is untracked too: git status runs
+ * with `--untracked-files=normal`, which reports such a folder once instead of
+ * listing every file in it. Any `??` entry that is an ancestor of another path
+ * must be such a folder, since a file has no descendants. */
+export function rowStatus(path, isDir, entries, dirStatuses) {
+  const own = entries[path];
+  if (own) return own;
+  if (isDir) {
+    const rolled = dirStatuses.get(path);
+    if (rolled) return rolled;
+  }
+  let dir = parentOf(path);
+  while (dir) {
+    if (entries[dir] === "??") return "??";
+    const up = parentOf(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return null;
+}

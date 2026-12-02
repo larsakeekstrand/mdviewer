@@ -100,7 +100,8 @@ ui/
   domcache.js     — DomCache (LRU of retained preview DOM) + canRetain /
                     entryUsable eligibility helpers; unit-tested
   gitstatus.js    — pure helpers: aggregateDirStatus + buildDirStatuses
-                    (precomputed dir→badge map); unit-tested
+                    (precomputed dir→badge map) + rowStatus (per-row badge,
+                    incl. inherited untracked); unit-tested
   review.js       — pure helpers: quoteBlock, formatReview, reanchorReviews
                     for Review Mode (unit-tested); DOM wiring lives in app.js
   mcp.js          — pure helpers: reviewButtonLabel, mcpHintText, reviewBusy,
@@ -215,6 +216,12 @@ icon.svg          — source for icon regeneration
   then a map lookup per row; it used to scan every status entry per directory
   row (O(rows × entries), with a fresh `Object.entries` array each time), which
   ran on every tree refresh and every 200 ms-debounced git refresh.
+  `git::status` runs with `--untracked-files=normal -- .`: only the open
+  folder's subtree, and a wholly untracked folder reported once (keyed by its
+  own path, trailing `/` stripped) instead of once per file inside it, which
+  was a JSON payload of tens of thousands of entries for one stray build dir.
+  `rowStatus` badges rows under such a folder from its single `??` entry: any
+  `??` key that is an ancestor of a row must be a folder.
 - **Mermaid**: `markdown.rs` emits ` ```mermaid ` fences as
   `<pre class="mermaid">` (a comrak `codefence_renderers` entry, not syntect);
   the frontend's `renderMermaid()` turns them into SVG after each morphdom
