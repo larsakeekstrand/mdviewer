@@ -58,6 +58,9 @@ pub struct AppState {
     pub startup_queue: Mutex<Option<Vec<launch::LaunchTarget>>>,
     /// UNIX seconds of the last won `claim_update_check` (0 = never).
     pub last_update_claim: AtomicU64,
+    /// Per-window folder-search generation: each search bumps its window's
+    /// counter, and a running walk stops once the counter has moved past it.
+    pub search_generations: Mutex<std::collections::HashMap<String, std::sync::Arc<AtomicU64>>>,
 }
 
 /// Marks the app as quitting and saves the window snapshot. An empty snapshot
@@ -162,6 +165,7 @@ pub fn run(startup: Startup) {
         main_placeholder: AtomicBool::new(false),
         startup_queue: Mutex::new(Some(Vec::new())),
         last_update_claim: AtomicU64::new(0),
+        search_generations: Mutex::new(std::collections::HashMap::new()),
     };
 
     let builder = tauri::Builder::default();

@@ -107,6 +107,8 @@ ui/
                     viewerState for the MCP review loop (unit-tested)
   integration.js  — pure helpers: statusButtonLabel, statusLabel, shouldNudge
                     for the Claude Code Integration window + nudge (unit-tested)
+  serialize.js    — ordering helpers for off-main-thread IPC: serialize
+                    (FIFO render queue), latestOnly, coalesce; unit-tested
   windowscope.js  — pure helpers for per-window behavior: anyDirty (close
                     guard on unsaved edits) + themeFromStorageEvent (cross-
                     window theme sync via the `storage` event); unit-tested
@@ -704,6 +706,19 @@ Windows-specific gotchas:
   through `getCurrentWebviewWindow().listen(...)` instead (`app.js` aliases
   this as `listen` at the top of the module), or window A's code reacts to
   events meant for window B.
+- **A non-`async` `#[tauri::command] fn` runs on the MAIN thread** and freezes
+  every window until it returns. Anything whose cost grows with the project or
+  the file (`git_status`, `search_in_folder`, `list_dir`, `render_file`,
+  `render_preview`, `read_model`) is an `async fn` that hands its body to
+  `commands::blocking` (`spawn_blocking`). The catch: replies can then arrive
+  out of order, which the main thread used to rule out. So `render_file` /
+  `render_preview` go through the FIFO `invokeRender` queue in `app.js`
+  (`ui/serialize.js`), `refreshGitStatus` keeps only the newest reply,
+  `refreshTree` is `coalesce`d, and tree/git replies for a root the window has
+  since left are dropped. `search_in_folder` bumps a per-window generation
+  (`AppState.search_generations`), and the walk it supersedes stops at the
+  next file. Writes (`save_file`, `toggle_task`) stay sync on purpose: running
+  one at a time is part of their read-verify-write safety.
 - **macOS predefined Quit fires only `RunEvent::Exit`** — no
   `ExitRequested`, no per-window `Destroyed`. ⌘Q (or Dock → Quit) goes through
   `NSApplication.terminate:`, which the Tauri runtime surfaces as a single
