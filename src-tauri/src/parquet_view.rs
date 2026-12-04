@@ -1,3 +1,4 @@
+use crate::code::escape_html;
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
 use parquet::record::Field;
 use parquet::schema::types::Type;
@@ -180,6 +181,91 @@ pub fn type_label(t: &Type) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub total_rows: u64,
+    pub codecs: Vec<String>,
+    pub columns: Vec<(String, String)>,
+    pub rows: Vec<Vec<String>>,
+    pub cells_truncated: bool,
+    pub read_error: Option<String>,
+}
+
+pub fn group_digits(n: u64) -> String {
+    let digits = n.to_string().into_bytes();
+    let first = digits.len() % 3;
+    let mut groups: Vec<&[u8]> = Vec::new();
+    if first > 0 {
+        groups.push(&digits[..first]);
+    }
+    groups.extend(digits[first..].chunks(3));
+    let groups: Vec<&str> = groups
+        .into_iter()
+        .map(|g| std::str::from_utf8(g).unwrap_or_default())
+        .collect();
+    groups.join(",")
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", group_digits(n), if n == 1 { one } else { many })
+}
+
+fn notice(text: &str) -> String {
+    format!("<p class=\"sheet-truncated\">{}</p>", escape_html(text))
+}
+
+pub fn preview_html(p: &Preview) -> String {
+    let mut summary = format!(
+        "{} · {}",
+        plural(p.total_rows, "row", "rows"),
+        plural(p.columns.len() as u64, "column", "columns")
+    );
+    if !p.codecs.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(&p.codecs.join(", "));
+    }
+    let mut out = format!("<p class=\"sheet-summary\">{}</p>", escape_html(&summary));
+
+    if (p.rows.len() as u64) < p.total_rows {
+        out.push_str(&notice(&format!(
+            "Showing first {} of {} rows.",
+            group_digits(p.rows.len() as u64),
+            group_digits(p.total_rows)
+        )));
+    }
+    if p.cells_truncated {
+        out.push_str(&notice("Some long values are cut short."));
+    }
+    if let Some(e) = &p.read_error {
+        out.push_str(&notice(&format!(
+            "Stopped after {} rows: {e}",
+            group_digits(p.rows.len() as u64)
+        )));
+    }
+
+    out.push_str("<table><thead><tr>");
+    for (name, ty) in &p.columns {
+        out.push_str(&format!(
+            "<th>{}<span class=\"col-type\">{}</span></th>",
+            escape_html(name),
+            escape_html(ty)
+        ));
+    }
+    out.push_str("</tr></thead><tbody>");
+    for row in &p.rows {
+        out.push_str("<tr>");
+        for cell in row {
+            out.push_str(&format!("<td>{}</td>", escape_html(cell)));
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table>");
+    if p.rows.is_empty() {
+        out.push_str("<p class=\"sheet-empty\">No rows.</p>");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +397,97 @@ mod tests {
                 "struct",
             ]
         );
+    }
+
+    fn preview(total: u64, rows: usize) -> Preview {
+        Preview {
+            total_rows: total,
+            codecs: vec!["zstd".into()],
+            columns: vec![
+                ("service".into(), "string".into()),
+                ("cost".into(), "decimal(38,10)".into()),
+            ],
+            rows: (0..rows)
+                .map(|i| vec![format!("svc{i}"), "1.5".into()])
+                .collect(),
+            cells_truncated: false,
+            read_error: None,
+        }
+    }
+
+    #[test]
+    fn group_digits_inserts_thousands_separators() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(4_812_907), "4,812,907");
+    }
+
+    #[test]
+    fn preview_html_shows_summary_types_and_rows() {
+        let html = preview_html(&preview(2, 2));
+        assert!(
+            html.contains(r#"<p class="sheet-summary">2 rows · 2 columns · zstd</p>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<th>service<span class="col-type">string</span></th>"#),
+            "{html}"
+        );
+        assert!(html.contains("<td>svc1</td>"), "{html}");
+        assert!(!html.contains("sheet-truncated"), "{html}");
+    }
+
+    #[test]
+    fn preview_html_notices_every_cut() {
+        let mut p = preview(4_812_907, 3);
+        p.cells_truncated = true;
+        p.read_error = Some("corrupt page".into());
+        let html = preview_html(&p);
+        assert!(
+            html.contains("Showing first 3 of 4,812,907 rows."),
+            "{html}"
+        );
+        assert!(html.contains("Some long values are cut short."), "{html}");
+        assert!(
+            html.contains("Stopped after 3 rows: corrupt page"),
+            "{html}"
+        );
+        assert_eq!(html.matches("sheet-truncated").count(), 3, "{html}");
+    }
+
+    #[test]
+    fn preview_html_empty_file() {
+        let html = preview_html(&preview(0, 0));
+        assert!(html.contains("<thead>"), "{html}");
+        assert!(
+            html.contains(r#"<p class="sheet-empty">No rows.</p>"#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn preview_html_singular_summary_without_codecs() {
+        let mut p = preview(1, 1);
+        p.codecs.clear();
+        p.columns.truncate(1);
+        p.rows[0].truncate(1);
+        let html = preview_html(&p);
+        assert!(
+            html.contains(r#"<p class="sheet-summary">1 row · 1 column</p>"#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn preview_html_escapes_untrusted_text() {
+        let mut p = preview(1, 1);
+        p.columns[0].0 = "<img src=x onerror=alert(1)>".into();
+        p.rows[0][0] = "<script>x</script>".into();
+        let html = preview_html(&p);
+        assert!(
+            !html.contains("<img") && !html.contains("<script>"),
+            "{html}"
+        );
+        assert!(html.contains("&lt;script&gt;"), "{html}");
     }
 }
