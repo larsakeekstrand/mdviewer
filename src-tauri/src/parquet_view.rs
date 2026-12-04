@@ -211,10 +211,15 @@ fn uuid_text(b: &[u8]) -> String {
 }
 
 const MAX_DECIMAL_DIGITS: i32 = 76;
+const MAX_DECIMAL_BYTES: usize = 32;
 
 fn decimal_text(d: &parquet::data_type::Decimal) -> String {
     let (p, s) = (d.precision(), d.scale());
-    if p > MAX_DECIMAL_DIGITS || !(0..=MAX_DECIMAL_DIGITS).contains(&s) || p < s {
+    if p > MAX_DECIMAL_DIGITS
+        || !(0..=MAX_DECIMAL_DIGITS).contains(&s)
+        || p < s
+        || d.data().len() > MAX_DECIMAL_BYTES
+    {
         return format!("<decimal({p},{s})>");
     }
     Field::Decimal(d.clone()).to_string()
@@ -568,7 +573,7 @@ fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Resul
         .map_err(|e| e.to_string())?;
     check_schema(&footer, &caps.schema_limits())?;
 
-    let file = SerializedFileReader::new(reader).map_err(|e| e.to_string())?;
+    let file = SerializedFileReader::new(reader).map_err(|e| short_error(e.to_string()))?;
     let meta = file.metadata();
     let total_rows = u64::try_from(meta.file_metadata().num_rows()).unwrap_or(0);
     let schema = meta.file_metadata().schema_descr();
@@ -598,7 +603,11 @@ fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Resul
     let mut rows = Vec::with_capacity(n);
     let mut cells_truncated = false;
     let mut read_error = None;
-    for row in file.get_row_iter(None).map_err(|e| e.to_string())?.take(n) {
+    for row in file
+        .get_row_iter(None)
+        .map_err(|e| short_error(e.to_string()))?
+        .take(n)
+    {
         match row {
             Ok(row) => rows.push(
                 row.get_column_iter()
@@ -832,6 +841,16 @@ mod tests {
             format_cell(&group(), CellFormat::Plain, 7),
             (r#"{"a": 1"#.into(), true)
         );
+    }
+
+    #[test]
+    fn long_decimal_bytes_format_to_a_label() {
+        let d = Decimal::from_bytes(ByteArray::from(vec![1u8; 1_000_000]), 10, 2);
+        assert_eq!(plain(&Field::Decimal(d)), "<decimal(10,2)>");
+        let mut at_limit = vec![0u8; 30];
+        at_limit.extend([0x30, 0x39]);
+        let d = Decimal::from_bytes(ByteArray::from(at_limit), 76, 2);
+        assert_eq!(plain(&Field::Decimal(d)), "123.45");
     }
 
     #[test]
