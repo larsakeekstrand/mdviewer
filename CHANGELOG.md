@@ -3,10 +3,17 @@
 User-facing notes for each release. The release workflow extracts the section
 matching the tag into the GitHub release page and the in-app "What's new" modal.
 
-## [Unreleased]
+## [1.26.0-rc.1] - 2026-12-04
+
+Beta: view Parquet files, such as AWS Cost and Usage Report exports.
 
 ### Added
-- **Parquet files open as tables.** Opening a `.parquet` file shows a summary (rows, columns, compression), typed column headers, and the first rows, reading only what it shows so even large files open fast. Claude Code can open them too.
+- **Parquet files open as tables.** Opening a `.parquet` file shows a summary
+  (rows, columns, compression), each column's name and type, and the first
+  rows. Only what is shown is read from disk, so even multi-gigabyte files open
+  quickly. A notice always says how many of the file's rows are shown. Find,
+  HTML and PDF export work as they do for spreadsheets, and Claude Code can
+  open Parquet files too.
 
 ## [1.25.1] - 2026-12-02
 
