@@ -58,13 +58,133 @@ pub fn rows_to_show(total_rows: u64, columns: usize, caps: &Caps) -> usize {
     usize::try_from(total_rows).map_or(budget, |t| budget.min(t))
 }
 
-pub fn format_field(f: &Field) -> String {
-    match f {
-        Field::Null => String::new(),
-        Field::Str(s) => s.clone(),
-        Field::Bytes(b) => bytes_text(b).map_or_else(|| bytes_label(b), str::to_string),
-        other => format_nested(other),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Millis,
+    Micros,
+    Nanos,
+}
+
+impl Unit {
+    fn from_parquet(u: &TimeUnit) -> Self {
+        match u {
+            TimeUnit::MILLIS => Unit::Millis,
+            TimeUnit::MICROS => Unit::Micros,
+            TimeUnit::NANOS => Unit::Nanos,
+        }
     }
+
+    fn per_second(self) -> i64 {
+        match self {
+            Unit::Millis => 1_000,
+            Unit::Micros => 1_000_000,
+            Unit::Nanos => 1_000_000_000,
+        }
+    }
+
+    fn digits(self) -> usize {
+        match self {
+            Unit::Millis => 3,
+            Unit::Micros => 6,
+            Unit::Nanos => 9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellFormat {
+    Plain,
+    Timestamp { unit: Unit, utc: bool },
+    Time { unit: Unit },
+    Uuid,
+}
+
+pub fn cell_format(t: &Type) -> CellFormat {
+    if t.is_group() {
+        return CellFormat::Plain;
+    }
+    match t.get_basic_info().logical_type_ref() {
+        Some(LogicalType::Timestamp(ts)) => CellFormat::Timestamp {
+            unit: Unit::from_parquet(&ts.unit),
+            utc: ts.is_adjusted_to_u_t_c,
+        },
+        Some(LogicalType::Time(tm)) => CellFormat::Time {
+            unit: Unit::from_parquet(&tm.unit),
+        },
+        Some(LogicalType::Uuid) => CellFormat::Uuid,
+        _ => CellFormat::Plain,
+    }
+}
+
+struct Out {
+    text: String,
+    left: usize,
+    cut: bool,
+}
+
+impl Out {
+    fn push(&mut self, s: &str) {
+        if self.cut {
+            return;
+        }
+        match s.char_indices().nth(self.left) {
+            Some((i, _)) => {
+                self.text.push_str(&s[..i]);
+                self.left = 0;
+                self.cut = true;
+            }
+            None => {
+                self.left -= s.chars().count();
+                self.text.push_str(s);
+            }
+        }
+    }
+
+    fn push_quoted(&mut self, s: &str) {
+        self.push("\"");
+        let mut from = 0;
+        for (i, c) in s.char_indices() {
+            if self.cut {
+                return;
+            }
+            if c == '"' || c == '\\' {
+                self.push(&s[from..i]);
+                self.push("\\");
+                from = i;
+            }
+        }
+        self.push(&s[from..]);
+        self.push("\"");
+    }
+}
+
+pub fn format_cell(f: &Field, fmt: CellFormat, max_chars: usize) -> (String, bool) {
+    let mut out = Out {
+        text: String::new(),
+        left: max_chars,
+        cut: false,
+    };
+    match (fmt, f) {
+        (_, Field::Null) => {}
+        (_, Field::Str(s)) => out.push(s),
+        (CellFormat::Uuid, Field::Bytes(b)) if b.len() == 16 => out.push(&uuid_text(b.data())),
+        (_, Field::Bytes(b)) => match bytes_text(b) {
+            Some(s) => out.push(s),
+            None => out.push(&bytes_label(b)),
+        },
+        (CellFormat::Timestamp { unit, utc }, Field::Long(v)) => {
+            out.push(&timestamp_text(*v, unit, utc));
+        }
+        (CellFormat::Timestamp { utc, .. }, Field::TimestampMillis(v)) => {
+            out.push(&timestamp_text(*v, Unit::Millis, utc));
+        }
+        (CellFormat::Timestamp { utc, .. }, Field::TimestampMicros(v)) => {
+            out.push(&timestamp_text(*v, Unit::Micros, utc));
+        }
+        (CellFormat::Time { unit }, Field::Long(v)) => out.push(&time_text(*v, unit)),
+        (_, other) => format_nested(other, &mut out),
+    }
+    (out.text, out.cut)
 }
 
 fn bytes_text(b: &parquet::data_type::ByteArray) -> Option<&str> {
@@ -78,62 +198,158 @@ fn bytes_label(b: &parquet::data_type::ByteArray) -> String {
     format!("<{} bytes>", b.len())
 }
 
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+fn uuid_text(b: &[u8]) -> String {
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
-fn format_nested(f: &Field) -> String {
+const MAX_DECIMAL_DIGITS: i32 = 76;
+
+fn decimal_text(d: &parquet::data_type::Decimal) -> String {
+    let (p, s) = (d.precision(), d.scale());
+    if p > MAX_DECIMAL_DIGITS || !(0..=MAX_DECIMAL_DIGITS).contains(&s) || p < s {
+        return format!("<decimal({p},{s})>");
+    }
+    Field::Decimal(d.clone()).to_string()
+}
+
+const FIRST_DAY: i64 = -719_528;
+const LAST_DAY: i64 = 2_932_896;
+
+fn civil_date(days: i64) -> Option<String> {
+    if !(FIRST_DAY..=LAST_DAY).contains(&days) {
+        return None;
+    }
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn clock(seconds_of_day: i64, fraction: i64, unit: Unit) -> String {
+    format!(
+        "{:02}:{:02}:{:02}.{fraction:0width$}",
+        seconds_of_day / 3_600,
+        seconds_of_day / 60 % 60,
+        seconds_of_day % 60,
+        width = unit.digits()
+    )
+}
+
+fn timestamp_text(v: i64, unit: Unit, utc: bool) -> String {
+    let seconds = v.div_euclid(unit.per_second());
+    let fraction = v.rem_euclid(unit.per_second());
+    let Some(date) = civil_date(seconds.div_euclid(86_400)) else {
+        return v.to_string();
+    };
+    let offset = if utc { " +00:00" } else { "" };
+    format!(
+        "{date} {}{offset}",
+        clock(seconds.rem_euclid(86_400), fraction, unit)
+    )
+}
+
+fn time_text(v: i64, unit: Unit) -> String {
+    if !(0..86_400 * unit.per_second()).contains(&v) {
+        return v.to_string();
+    }
+    clock(v / unit.per_second(), v % unit.per_second(), unit)
+}
+
+fn format_nested(f: &Field, out: &mut Out) {
     match f {
-        Field::Null => "null".to_string(),
-        Field::Bool(v) => v.to_string(),
-        Field::Byte(v) => v.to_string(),
-        Field::Short(v) => v.to_string(),
-        Field::Int(v) => v.to_string(),
-        Field::Long(v) => v.to_string(),
-        Field::UByte(v) => v.to_string(),
-        Field::UShort(v) => v.to_string(),
-        Field::UInt(v) => v.to_string(),
-        Field::ULong(v) => v.to_string(),
-        Field::Float16(v) => f32::from(*v).to_string(),
-        Field::Float(v) => v.to_string(),
-        Field::Double(v) => v.to_string(),
-        Field::Decimal(_)
-        | Field::Date(_)
-        | Field::TimeMillis(_)
-        | Field::TimeMicros(_)
-        | Field::TimestampMillis(_)
-        | Field::TimestampMicros(_) => f.to_string(),
-        Field::Str(s) => quote(s),
+        Field::Null => out.push("null"),
+        Field::Bool(v) => out.push(&v.to_string()),
+        Field::Byte(v) => out.push(&v.to_string()),
+        Field::Short(v) => out.push(&v.to_string()),
+        Field::Int(v) => out.push(&v.to_string()),
+        Field::Long(v) => out.push(&v.to_string()),
+        Field::UByte(v) => out.push(&v.to_string()),
+        Field::UShort(v) => out.push(&v.to_string()),
+        Field::UInt(v) => out.push(&v.to_string()),
+        Field::ULong(v) => out.push(&v.to_string()),
+        Field::Float16(v) => out.push(&f32::from(*v).to_string()),
+        Field::Float(v) => out.push(&v.to_string()),
+        Field::Double(v) => out.push(&v.to_string()),
+        Field::Decimal(d) => out.push(&decimal_text(d)),
+        Field::Date(d) => out.push(&civil_date(i64::from(*d)).unwrap_or_else(|| d.to_string())),
+        Field::TimeMillis(v) => out.push(&time_text(i64::from(*v), Unit::Millis)),
+        Field::TimeMicros(v) => out.push(&time_text(*v, Unit::Micros)),
+        Field::TimestampMillis(v) => out.push(&timestamp_text(*v, Unit::Millis, true)),
+        Field::TimestampMicros(v) => out.push(&timestamp_text(*v, Unit::Micros, true)),
+        Field::Str(s) => out.push_quoted(s),
         Field::Bytes(b) => match bytes_text(b) {
-            Some(s) => quote(s),
-            None => bytes_label(b),
+            Some(s) => out.push_quoted(s),
+            None => out.push(&bytes_label(b)),
         },
         Field::Group(row) => {
-            let parts: Vec<String> = row
-                .get_column_iter()
-                .map(|(k, v)| format!("{}: {}", quote(k), format_nested(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
+            out.push("{");
+            for (i, (k, v)) in row.get_column_iter().enumerate() {
+                if out.cut {
+                    return;
+                }
+                if i > 0 {
+                    out.push(", ");
+                }
+                out.push_quoted(k);
+                out.push(": ");
+                format_nested(v, out);
+            }
+            out.push("}");
         }
         Field::ListInternal(l) => {
-            let parts: Vec<String> = l.elements().iter().map(format_nested).collect();
-            format!("[{}]", parts.join(", "))
+            out.push("[");
+            for (i, v) in l.elements().iter().enumerate() {
+                if out.cut {
+                    return;
+                }
+                if i > 0 {
+                    out.push(", ");
+                }
+                format_nested(v, out);
+            }
+            out.push("]");
         }
         Field::MapInternal(m) => {
-            let parts: Vec<String> = m
-                .entries()
-                .iter()
-                .map(|(k, v)| format!("{}: {}", format_nested(k), format_nested(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
+            out.push("{");
+            for (i, (k, v)) in m.entries().iter().enumerate() {
+                if out.cut {
+                    return;
+                }
+                if i > 0 {
+                    out.push(", ");
+                }
+                format_nested(k, out);
+                out.push(": ");
+                format_nested(v, out);
+            }
+            out.push("}");
         }
     }
 }
 
-pub fn truncate_cell(s: String, max_chars: usize) -> (String, bool) {
-    match s.char_indices().nth(max_chars) {
-        Some((i, _)) => (s[..i].to_string(), true),
-        None => (s, false),
+const MAX_ERROR_CHARS: usize = 300;
+
+pub fn short_error(e: String) -> String {
+    match e.char_indices().nth(MAX_ERROR_CHARS) {
+        Some(_) => {
+            let keep: String = e.chars().take(MAX_ERROR_CHARS - 1).collect();
+            format!("{keep}…")
+        }
+        None => e,
     }
 }
 
@@ -256,8 +472,8 @@ pub fn preview_html(p: &Preview) -> String {
     }
     if let Some(e) = &p.read_error {
         out.push_str(&notice(&format!(
-            "Stopped after {} rows: {e}",
-            group_digits(p.rows.len() as u64)
+            "Stopped after {}: {e}",
+            plural(p.rows.len() as u64, "row", "rows")
         )));
     }
 
@@ -278,10 +494,17 @@ pub fn preview_html(p: &Preview) -> String {
         out.push_str("</tr>");
     }
     out.push_str("</tbody></table>");
-    if p.rows.is_empty() {
+    if p.total_rows == 0 {
         out.push_str("<p class=\"sheet-empty\">No rows.</p>");
     }
     out
+}
+
+fn finish(p: Preview) -> Result<String, String> {
+    match (&p.read_error, p.rows.is_empty()) {
+        (Some(e), true) => Err(e.clone()),
+        _ => Ok(preview_html(&p)),
+    }
 }
 
 pub fn check_footer(file_len: u64, tail: &[u8; 8], caps: &Caps) -> Result<(), String> {
@@ -303,9 +526,7 @@ pub fn check_footer(file_len: u64, tail: &[u8; 8], caps: &Caps) -> Result<(), St
 pub fn check_column_chunks(uncompressed_sizes: &[i64], caps: &Caps) -> Result<(), String> {
     let too_big = |&s: &i64| u64::try_from(s).map_or(true, |s| s > caps.max_column_chunk_bytes);
     if uncompressed_sizes.iter().any(too_big) {
-        return Err(
-            "This Parquet file declares a column larger than MDViewer will preview".to_string(),
-        );
+        return Err("it declares a column larger than MDViewer will preview".to_string());
     }
     Ok(())
 }
@@ -350,14 +571,13 @@ fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Resul
     let file = SerializedFileReader::new(reader).map_err(|e| e.to_string())?;
     let meta = file.metadata();
     let total_rows = u64::try_from(meta.file_metadata().num_rows()).unwrap_or(0);
-    let columns: Vec<(String, String)> = meta
-        .file_metadata()
-        .schema_descr()
-        .root_schema()
-        .get_fields()
+    let schema = meta.file_metadata().schema_descr();
+    let fields = schema.root_schema().get_fields();
+    let columns: Vec<(String, String)> = fields
         .iter()
         .map(|f| (f.name().to_string(), type_label(f)))
         .collect();
+    let formats: Vec<CellFormat> = fields.iter().map(|f| cell_format(f)).collect();
     let mut codecs: Vec<String> = Vec::new();
     if let Some(group) = meta.row_groups().first() {
         for c in group.columns() {
@@ -374,7 +594,7 @@ fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Resul
         .collect();
     check_column_chunks(&sizes, caps)?;
 
-    let n = rows_to_show(total_rows, columns.len(), caps);
+    let n = rows_to_show(total_rows, schema.num_columns(), caps);
     let mut rows = Vec::with_capacity(n);
     let mut cells_truncated = false;
     let mut read_error = None;
@@ -382,28 +602,29 @@ fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Resul
         match row {
             Ok(row) => rows.push(
                 row.get_column_iter()
-                    .map(|(_, f)| {
-                        let (text, cut) = truncate_cell(format_field(f), caps.max_cell_chars);
+                    .zip(&formats)
+                    .map(|((_, f), fmt)| {
+                        let (text, cut) = format_cell(f, *fmt, caps.max_cell_chars);
                         cells_truncated |= cut;
                         text
                     })
                     .collect(),
             ),
             Err(e) => {
-                read_error = Some(e.to_string());
+                read_error = Some(short_error(e.to_string()));
                 break;
             }
         }
     }
 
-    Ok(preview_html(&Preview {
+    finish(Preview {
         total_rows,
         codecs,
         columns,
         rows,
         cells_truncated,
         read_error,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -411,6 +632,7 @@ pub(crate) mod fixtures {
     use arrow_array::builder::{Int64Builder, ListBuilder, MapBuilder, StringBuilder};
     use arrow_array::{
         ArrayRef, Decimal128Array, RecordBatch, StringArray, TimestampMillisecondArray,
+        TimestampNanosecondArray,
     };
     use parquet::arrow::ArrowWriter;
     use parquet::basic::{Compression, ZstdLevel};
@@ -423,6 +645,12 @@ pub(crate) mod fixtures {
         let ts = TimestampMillisecondArray::from(
             (start..start + n)
                 .map(|i| 1_700_000_000_000 + i as i64 * 1000)
+                .collect::<Vec<_>>(),
+        )
+        .with_timezone("UTC");
+        let ns = TimestampNanosecondArray::from(
+            (start..start + n)
+                .map(|i| 1_700_000_000_123_456_789 + i as i64 * 1_000_000_000)
                 .collect::<Vec<_>>(),
         )
         .with_timezone("UTC");
@@ -454,6 +682,7 @@ pub(crate) mod fixtures {
             ("product_servicecode", Arc::new(svc) as ArrayRef, true),
             ("ids", Arc::new(ids.finish()) as ArrayRef, true),
             ("resource_tags", Arc::new(tags.finish()) as ArrayRef, true),
+            ("event_time", Arc::new(ns) as ArrayRef, true),
         ])
         .unwrap()
     }
@@ -506,48 +735,46 @@ mod tests {
         assert_eq!(rows_to_show(50, 0, &c), 50);
     }
 
-    #[test]
-    fn format_field_scalars() {
-        assert_eq!(format_field(&Field::Null), "");
-        assert_eq!(format_field(&Field::Str("AmazonEC2".into())), "AmazonEC2");
-        assert_eq!(format_field(&Field::Bool(true)), "true");
-        assert_eq!(format_field(&Field::Long(-42)), "-42");
-        assert_eq!(
-            format_field(&Field::ULong(u64::MAX)),
-            "18446744073709551615"
-        );
-        assert_eq!(format_field(&Field::Double(0.0)), "0");
-        assert_eq!(format_field(&Field::Double(0.25)), "0.25");
-        assert_eq!(format_field(&Field::Float(1.5)), "1.5");
-        assert_eq!(format_field(&Field::Double(f64::NAN)), "NaN");
-        assert_eq!(
-            format_field(&Field::Decimal(Decimal::from_i64(12345, 38, 10))),
-            "0.0000012345"
-        );
-        assert_eq!(
-            format_field(&Field::TimestampMillis(1_700_000_001_000)),
-            "2023-11-14 22:13:21.000 +00:00"
-        );
-        assert_eq!(
-            format_field(&Field::Date(19_675)),
-            Field::Date(19_675).to_string()
-        );
+    fn plain(f: &Field) -> String {
+        format_cell(f, CellFormat::Plain, usize::MAX).0
     }
 
     #[test]
-    fn format_field_shows_utf8_bytes_as_text() {
+    fn format_cell_scalars() {
+        assert_eq!(plain(&Field::Null), "");
+        assert_eq!(plain(&Field::Str("AmazonEC2".into())), "AmazonEC2");
+        assert_eq!(plain(&Field::Bool(true)), "true");
+        assert_eq!(plain(&Field::Long(-42)), "-42");
+        assert_eq!(plain(&Field::ULong(u64::MAX)), "18446744073709551615");
+        assert_eq!(plain(&Field::Double(0.0)), "0");
+        assert_eq!(plain(&Field::Double(0.25)), "0.25");
+        assert_eq!(plain(&Field::Float(1.5)), "1.5");
+        assert_eq!(plain(&Field::Double(f64::NAN)), "NaN");
         assert_eq!(
-            format_field(&Field::Bytes(ByteArray::from("us-east-1"))),
+            plain(&Field::Decimal(Decimal::from_i64(12345, 38, 10))),
+            "0.0000012345"
+        );
+        assert_eq!(
+            plain(&Field::TimestampMillis(1_700_000_001_000)),
+            "2023-11-14 22:13:21.000 +00:00"
+        );
+        assert_eq!(plain(&Field::Date(19_675)), Field::Date(19_675).to_string());
+    }
+
+    #[test]
+    fn format_cell_shows_utf8_bytes_as_text() {
+        assert_eq!(
+            plain(&Field::Bytes(ByteArray::from("us-east-1"))),
             "us-east-1"
         );
         assert_eq!(
-            format_field(&Field::Bytes(ByteArray::from(vec![0u8, 159, 146, 150]))),
+            plain(&Field::Bytes(ByteArray::from(vec![0u8, 159, 146, 150]))),
             "<4 bytes>"
         );
     }
 
     #[test]
-    fn format_field_renders_groups_as_compact_json_like_text() {
+    fn format_cell_renders_groups_as_compact_json_like_text() {
         let row = Row::new(vec![
             ("Team".into(), Field::Str("web".into())),
             ("Count".into(), Field::Int(3)),
@@ -555,16 +782,230 @@ mod tests {
             ("Q".into(), Field::Str("a\"b\\c".into())),
         ]);
         assert_eq!(
-            format_field(&Field::Group(row)),
+            plain(&Field::Group(row)),
             r#"{"Team": "web", "Count": 3, "Note": null, "Q": "a\"b\\c"}"#
         );
     }
 
     #[test]
-    fn truncate_cell_cuts_on_char_boundaries() {
-        assert_eq!(truncate_cell("abc".into(), 5), ("abc".into(), false));
-        assert_eq!(truncate_cell("åäöü".into(), 2), ("åä".into(), true));
-        assert_eq!(truncate_cell("😀😀".into(), 1), ("😀".into(), true));
+    fn format_cell_cuts_on_char_boundaries() {
+        let cell = |s: &str, max| format_cell(&Field::Str(s.into()), CellFormat::Plain, max);
+        assert_eq!(cell("abc", 5), ("abc".into(), false));
+        assert_eq!(cell("abc", 3), ("abc".into(), false));
+        assert_eq!(cell("åäöü", 2), ("åä".into(), true));
+        assert_eq!(cell("😀😀", 1), ("😀".into(), true));
+    }
+
+    #[test]
+    fn nested_formatting_stops_at_the_cell_limit() {
+        let huge = "x".repeat(1_000_000);
+        let row = Row::new(vec![
+            ("big".into(), Field::Str(huge.clone())),
+            ("n".into(), Field::Int(1)),
+        ]);
+        let (text, cut) = format_cell(&Field::Group(row), CellFormat::Plain, 100);
+        assert!(cut);
+        assert_eq!(text, format!(r#"{{"big": "{}"#, "x".repeat(91)));
+        let many = Row::new(
+            (0..100_000)
+                .map(|i| (format!("k{i}"), Field::Int(i)))
+                .collect(),
+        );
+        let (text, cut) = format_cell(&Field::Group(many), CellFormat::Plain, 20);
+        assert_eq!((text.as_str(), cut), (r#"{"k0": 0, "k1": 1, ""#, true));
+        let (text, cut) = format_cell(
+            &Field::Bytes(ByteArray::from(huge.as_str())),
+            CellFormat::Plain,
+            10,
+        );
+        assert_eq!((text.as_str(), cut), ("xxxxxxxxxx", true));
+    }
+
+    #[test]
+    fn nested_formatting_flags_a_value_exactly_at_the_limit_as_whole() {
+        let group = || Field::Group(Row::new(vec![("a".into(), Field::Int(1))]));
+        assert_eq!(
+            format_cell(&group(), CellFormat::Plain, 8),
+            (r#"{"a": 1}"#.into(), false)
+        );
+        assert_eq!(
+            format_cell(&group(), CellFormat::Plain, 7),
+            (r#"{"a": 1"#.into(), true)
+        );
+    }
+
+    #[test]
+    fn huge_decimal_formats_to_a_label() {
+        let d = Decimal::from_bytes(ByteArray::from(vec![1u8]), 1_000_000, 1_000_000);
+        assert_eq!(plain(&Field::Decimal(d)), "<decimal(1000000,1000000)>");
+        let d = Decimal::from_bytes(ByteArray::from(vec![1u8]), 76, 76);
+        assert_eq!(plain(&Field::Decimal(d)), format!("0.{}1", "0".repeat(75)));
+    }
+
+    #[test]
+    fn dates_and_times_match_the_crates_display_in_range() {
+        for f in [
+            Field::TimestampMillis(-1),
+            Field::TimestampMillis(1_700_000_001_234),
+            Field::TimestampMicros(1_700_000_000_123_456),
+            Field::TimestampMicros(-62_135_596_800_000_000),
+            Field::Date(0),
+            Field::Date(-1),
+            Field::Date(2_932_896),
+            Field::TimeMillis(45_296_789),
+            Field::TimeMicros(45_296_789_012),
+        ] {
+            assert_eq!(plain(&f), f.to_string(), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_dates_and_times_fall_back_to_the_raw_integer() {
+        assert_eq!(
+            plain(&Field::TimestampMillis(i64::MAX)),
+            "9223372036854775807"
+        );
+        assert_eq!(
+            plain(&Field::TimestampMicros(i64::MIN)),
+            "-9223372036854775808"
+        );
+        assert_eq!(plain(&Field::Date(i32::MAX)), "2147483647");
+        assert_eq!(plain(&Field::Date(i32::MIN)), "-2147483648");
+        assert_eq!(plain(&Field::TimeMillis(-1)), "-1");
+        let time_ns = CellFormat::Time { unit: Unit::Nanos };
+        assert_eq!(format_cell(&Field::Long(-1), time_ns, 99).0, "-1");
+        assert_eq!(
+            format_cell(&Field::Long(86_400_000_000_000), time_ns, 99).0,
+            "86400000000000"
+        );
+    }
+
+    fn formats(schema: &str) -> Vec<CellFormat> {
+        parquet::schema::parser::parse_message_type(schema)
+            .unwrap()
+            .get_fields()
+            .iter()
+            .map(|f| cell_format(f))
+            .collect()
+    }
+
+    #[test]
+    fn cell_format_follows_the_logical_type() {
+        assert_eq!(
+            formats(
+                "message m {
+                  optional int64 ns (TIMESTAMP(NANOS, true));
+                  optional int64 local_us (TIMESTAMP(MICROS, false));
+                  optional int64 ms (TIMESTAMP(MILLIS, true));
+                  optional int64 tod (TIME(NANOS, true));
+                  optional fixed_len_byte_array(16) id (UUID);
+                  optional int64 plain;
+                  optional group g { optional int64 ts (TIMESTAMP(NANOS, true)); }
+                }"
+            ),
+            [
+                CellFormat::Timestamp {
+                    unit: Unit::Nanos,
+                    utc: true
+                },
+                CellFormat::Timestamp {
+                    unit: Unit::Micros,
+                    utc: false
+                },
+                CellFormat::Timestamp {
+                    unit: Unit::Millis,
+                    utc: true
+                },
+                CellFormat::Time { unit: Unit::Nanos },
+                CellFormat::Uuid,
+                CellFormat::Plain,
+                CellFormat::Plain,
+            ]
+        );
+    }
+
+    #[test]
+    fn nanosecond_timestamps_and_times_are_readable() {
+        let ts = |utc| CellFormat::Timestamp {
+            unit: Unit::Nanos,
+            utc,
+        };
+        let v = Field::Long(1_700_000_000_123_456_789);
+        assert_eq!(
+            format_cell(&v, ts(true), 99).0,
+            "2023-11-14 22:13:20.123456789 +00:00"
+        );
+        assert_eq!(
+            format_cell(&v, ts(false), 99).0,
+            "2023-11-14 22:13:20.123456789"
+        );
+        assert_eq!(
+            format_cell(&Field::Long(-1), ts(true), 99).0,
+            "1969-12-31 23:59:59.999999999 +00:00"
+        );
+        let tod = CellFormat::Time { unit: Unit::Nanos };
+        assert_eq!(
+            format_cell(&Field::Long(3_723_000_000_123), tod, 99).0,
+            "01:02:03.000000123"
+        );
+    }
+
+    #[test]
+    fn local_timestamps_have_no_offset() {
+        let local = |unit| CellFormat::Timestamp { unit, utc: false };
+        assert_eq!(
+            format_cell(
+                &Field::TimestampMillis(1_700_000_001_000),
+                local(Unit::Millis),
+                99
+            )
+            .0,
+            "2023-11-14 22:13:21.000"
+        );
+        assert_eq!(
+            format_cell(
+                &Field::TimestampMicros(1_700_000_001_000_002),
+                local(Unit::Micros),
+                99
+            )
+            .0,
+            "2023-11-14 22:13:21.000002"
+        );
+        let utc = CellFormat::Timestamp {
+            unit: Unit::Millis,
+            utc: true,
+        };
+        assert_eq!(
+            format_cell(&Field::TimestampMillis(1_700_000_001_000), utc, 99).0,
+            "2023-11-14 22:13:21.000 +00:00"
+        );
+    }
+
+    #[test]
+    fn uuids_format_as_hyphenated_hex() {
+        let bytes: Vec<u8> = (0u8..16).map(|b| b * 17).collect();
+        assert_eq!(
+            format_cell(&Field::Bytes(ByteArray::from(bytes)), CellFormat::Uuid, 99).0,
+            "00112233-4455-6677-8899-aabbccddeeff"
+        );
+        assert_eq!(
+            format_cell(
+                &Field::Bytes(ByteArray::from(vec![0u8; 3])),
+                CellFormat::Uuid,
+                99
+            )
+            .0,
+            "<3 bytes>"
+        );
+    }
+
+    #[test]
+    fn short_error_caps_crate_error_text() {
+        assert_eq!(short_error("corrupt page".into()), "corrupt page");
+        let cut = short_error("é".repeat(1_000));
+        assert_eq!(cut.chars().count(), 300);
+        assert!(cut.ends_with("é…"), "{cut}");
+        assert_eq!(short_error("x".repeat(300)), "x".repeat(300));
     }
 
     #[test]
@@ -671,6 +1112,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_html_says_row_for_a_single_row() {
+        let mut p = preview(10, 1);
+        p.read_error = Some("corrupt page".into());
+        let html = preview_html(&p);
+        assert!(html.contains("Stopped after 1 row: corrupt page"), "{html}");
+    }
+
+    #[test]
+    fn a_failure_on_the_first_row_is_an_error_not_an_empty_table() {
+        let mut p = preview(5, 0);
+        p.read_error = Some("corrupt page".into());
+        assert_eq!(finish(p), Err("corrupt page".to_string()));
+        assert!(finish(preview(5, 2)).is_ok());
+    }
+
+    #[test]
+    fn no_rows_notice_only_for_a_file_without_rows() {
+        let html = preview_html(&preview(5, 0));
+        assert!(!html.contains("No rows."), "{html}");
+    }
+
+    #[test]
     fn preview_html_empty_file() {
         let html = preview_html(&preview(0, 0));
         assert!(html.contains("<thead>"), "{html}");
@@ -736,9 +1199,9 @@ mod tests {
         let c = Caps::default();
         assert!(check_column_chunks(&[1 << 20, 900 << 20, 2 << 30], &c).is_ok());
         let err = check_column_chunks(&[1 << 20, (2 << 30) + 1], &c).unwrap_err();
-        assert!(
-            err.contains("declares a column larger than MDViewer will preview"),
-            "{err}"
+        assert_eq!(
+            err,
+            "it declares a column larger than MDViewer will preview"
         );
         assert!(check_column_chunks(&[-1], &c).is_err());
     }
@@ -789,7 +1252,15 @@ mod tests {
     fn fixture_round_trip_renders_types_and_values() {
         let dir = TempDir::new("round_trip");
         let html = render_parquet(&dir.fixture(10, 1_000), &Caps::default()).unwrap();
-        assert!(html.contains("10 rows · 5 columns · zstd"), "{html}");
+        assert!(html.contains("10 rows · 6 columns · zstd"), "{html}");
+        assert!(
+            html.contains(r#"<th>event_time<span class="col-type">timestamp(ns, UTC)</span></th>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains("<td>2023-11-14 22:13:21.123456789 +00:00</td>"),
+            "{html}"
+        );
         assert!(
             html.contains(
                 r#"<th>line_item_usage_start_date<span class="col-type">timestamp(ms, UTC)</span></th>"#
@@ -839,6 +1310,43 @@ mod tests {
         let html = render_parquet(&dir.fixture(6_000, 6_000), &caps).unwrap();
         assert_eq!(body_rows(&html), 50);
         assert!(html.contains("Showing first 50 of 6,000 rows."), "{html}");
+    }
+
+    #[test]
+    fn the_cell_budget_counts_leaf_columns() {
+        use parquet::data_type::Int32Type;
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        let leaves: String = (0..50).map(|i| format!("required int32 c{i};")).collect();
+        let schema = parquet::schema::parser::parse_message_type(&format!(
+            "message m {{ required group s {{ {leaves} }} }}"
+        ))
+        .unwrap();
+        let dir = TempDir::new("leaf_budget");
+        let path = dir.0.join("wide_struct.parquet");
+        let mut writer = SerializedFileWriter::new(
+            std::fs::File::create(&path).unwrap(),
+            Arc::new(schema),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut col) = group.next_column().unwrap() {
+            col.typed::<Int32Type>()
+                .write_batch(&(0..10).collect::<Vec<i32>>(), None, None)
+                .unwrap();
+            col.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        let caps = Caps {
+            max_total_cells: 100,
+            ..Caps::default()
+        };
+        let html = render_parquet(&path, &caps).unwrap();
+        assert!(html.contains("10 rows · 1 column"), "{html}");
+        assert_eq!(body_rows(&html), 2);
+        assert!(html.contains("Showing first 2 of 10 rows."), "{html}");
     }
 
     struct Counting(std::fs::File, Arc<AtomicU64>);
@@ -999,9 +1507,9 @@ mod tests {
             ..Caps::default()
         };
         let err = render_parquet(&dir.fixture(1_000, 1_000), &caps).unwrap_err();
-        assert!(
-            err.contains("declares a column larger than MDViewer will preview"),
-            "{err}"
+        assert_eq!(
+            err,
+            "Can't read this Parquet file: it declares a column larger than MDViewer will preview"
         );
     }
 }
