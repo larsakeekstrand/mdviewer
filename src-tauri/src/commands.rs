@@ -268,6 +268,17 @@ fn render_file_sync(
         }
     }
 
+    // Must precede the whole-file read below: a Parquet file can be many GB.
+    if crate::parquet_view::is_parquet_path(&p) {
+        let html = crate::parquet_view::render_parquet(&p, &crate::parquet_view::Caps::default())?;
+        return Ok(RenderedFile {
+            html: Some(html),
+            path,
+            raw,
+            stamp: stable_stamp(before, current_stamp(&p)),
+        });
+    }
+
     let bytes = std::fs::read(&p).map_err(|e| format!("cannot read '{}': {}", p.display(), e))?;
     let stamp = stable_stamp(before, current_stamp(&p));
     let theme = theme.as_deref().unwrap_or("light");
@@ -1854,6 +1865,38 @@ mod tests {
         assert!(html.contains("<h2>Data</h2>"), "{html}");
         assert!(html.contains("<th>Item</th>"), "{html}");
         assert!(!html.contains("Can't preview"), "{html}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_file_renders_parquet_as_a_table() {
+        let dir = std::env::temp_dir().join(format!("mdv-pq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cur.parquet");
+        crate::parquet_view::fixtures::write_fixture(&f, 10, 10);
+
+        let out = render_file_sync(f.to_string_lossy().into_owned(), None, None, None).unwrap();
+        assert!(out.stamp.is_some());
+        let html = out.html.unwrap();
+        assert!(html.contains("class=\"sheet-summary\""), "{html}");
+        assert!(html.contains("line_item_unblended_cost"), "{html}");
+        assert!(!html.contains("Can't preview"), "{html}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_file_parquet_honors_the_stamp() {
+        let dir = std::env::temp_dir().join(format!("mdv-pq-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cur.parquet");
+        crate::parquet_view::fixtures::write_fixture(&f, 10, 10);
+        let path = f.to_string_lossy().into_owned();
+
+        let first = render_file_sync(path.clone(), None, None, None).unwrap();
+        let second = render_file_sync(path, None, None, first.stamp.clone()).unwrap();
+        assert!(second.html.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
