@@ -1,5 +1,6 @@
 use crate::code::escape_html;
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
+use parquet::file::reader::{ChunkReader, FileReader, SerializedFileReader};
 use parquet::record::Field;
 use parquet::schema::types::Type;
 use std::path::Path;
@@ -305,11 +306,164 @@ pub fn codec_name(c: parquet::basic::Compression) -> &'static str {
     }
 }
 
+pub fn render_parquet(path: &Path, caps: &Caps) -> Result<String, String> {
+    let prefix = |e: String| format!("Can't read this Parquet file: {e}");
+    let file = std::fs::File::open(path).map_err(|e| prefix(e.to_string()))?;
+    render_from_reader(file, caps).map_err(prefix)
+}
+
+fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Result<String, String> {
+    let len = reader.len();
+    if len < 12 {
+        return Err("not a Parquet file".to_string());
+    }
+    let tail: [u8; 8] = reader
+        .get_bytes(len - 8, 8)
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .try_into()
+        .map_err(|_| "the file is cut off or corrupt".to_string())?;
+    check_footer(len, &tail, caps)?;
+
+    let file = SerializedFileReader::new(reader).map_err(|e| e.to_string())?;
+    let meta = file.metadata();
+    let total_rows = u64::try_from(meta.file_metadata().num_rows()).unwrap_or(0);
+    let columns: Vec<(String, String)> = meta
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields()
+        .iter()
+        .map(|f| (f.name().to_string(), type_label(f)))
+        .collect();
+    let mut codecs: Vec<String> = Vec::new();
+    if let Some(group) = meta.row_groups().first() {
+        for c in group.columns() {
+            let name = codec_name(c.compression()).to_string();
+            if !codecs.contains(&name) {
+                codecs.push(name);
+            }
+        }
+    }
+    let sizes: Vec<i64> = meta
+        .row_groups()
+        .iter()
+        .flat_map(|g| g.columns().iter().map(|c| c.uncompressed_size()))
+        .collect();
+    check_column_chunks(&sizes, caps)?;
+
+    let n = rows_to_show(total_rows, columns.len(), caps);
+    let mut rows = Vec::with_capacity(n);
+    let mut cells_truncated = false;
+    let mut read_error = None;
+    for row in file.get_row_iter(None).map_err(|e| e.to_string())?.take(n) {
+        match row {
+            Ok(row) => rows.push(
+                row.get_column_iter()
+                    .map(|(_, f)| {
+                        let (text, cut) = truncate_cell(format_field(f), caps.max_cell_chars);
+                        cells_truncated |= cut;
+                        text
+                    })
+                    .collect(),
+            ),
+            Err(e) => {
+                read_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    Ok(preview_html(&Preview {
+        total_rows,
+        codecs,
+        columns,
+        rows,
+        cells_truncated,
+        read_error,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use arrow_array::builder::{Int64Builder, ListBuilder, MapBuilder, StringBuilder};
+    use arrow_array::{
+        ArrayRef, Decimal128Array, RecordBatch, StringArray, TimestampMillisecondArray,
+    };
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::{Compression, ZstdLevel};
+    use parquet::file::properties::WriterProperties;
+    use std::fs::File;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn batch(start: usize, n: usize) -> RecordBatch {
+        let ts = TimestampMillisecondArray::from(
+            (start..start + n)
+                .map(|i| 1_700_000_000_000 + i as i64 * 1000)
+                .collect::<Vec<_>>(),
+        )
+        .with_timezone("UTC");
+        let cost = Decimal128Array::from(
+            (start..start + n)
+                .map(|i| (i % 100_000) as i128 * 12345)
+                .collect::<Vec<_>>(),
+        )
+        .with_precision_and_scale(38, 10)
+        .unwrap();
+        let svc = StringArray::from(
+            (start..start + n)
+                .map(|i| (i % 7 != 6).then(|| format!("AmazonEC2-{}", i % 37)))
+                .collect::<Vec<_>>(),
+        );
+        let mut ids = ListBuilder::new(Int64Builder::new());
+        let mut tags = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        for _ in 0..n {
+            ids.append_value([Some(1), Some(2), Some(3)]);
+            tags.keys().append_value("Team");
+            tags.values().append_value("web");
+            tags.keys().append_value("Env");
+            tags.values().append_value("prod");
+            tags.append(true).unwrap();
+        }
+        RecordBatch::try_from_iter_with_nullable(vec![
+            ("line_item_usage_start_date", Arc::new(ts) as ArrayRef, true),
+            ("line_item_unblended_cost", Arc::new(cost) as ArrayRef, true),
+            ("product_servicecode", Arc::new(svc) as ArrayRef, true),
+            ("ids", Arc::new(ids.finish()) as ArrayRef, true),
+            ("resource_tags", Arc::new(tags.finish()) as ArrayRef, true),
+        ])
+        .unwrap()
+    }
+
+    pub fn write_fixture(path: &Path, rows: usize, rows_per_group: usize) {
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_data_page_size_limit(64 * 1024)
+            .set_dictionary_page_size_limit(64 * 1024)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            File::create(path).unwrap(),
+            batch(0, 0).schema(),
+            Some(props),
+        )
+        .unwrap();
+        for start in (0..rows).step_by(rows_per_group.max(1)) {
+            let n = rows_per_group.min(rows - start);
+            writer.write(&batch(start, n)).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use parquet::data_type::{ByteArray, Decimal};
     use parquet::record::{Field, Row};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::sync::Arc;
 
     #[test]
     fn is_parquet_path_matches_extension_case_insensitively() {
@@ -573,5 +727,167 @@ mod tests {
         assert_eq!(codec_name(Compression::ZSTD(ZstdLevel::default())), "zstd");
         assert_eq!(codec_name(Compression::SNAPPY), "snappy");
         assert_eq!(codec_name(Compression::UNCOMPRESSED), "uncompressed");
+    }
+
+    static TEMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mdviewer_parquet_test_{}_{name}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn fixture(&self, rows: usize, rows_per_group: usize) -> std::path::PathBuf {
+            let path = self.0.join("cur.parquet");
+            fixtures::write_fixture(&path, rows, rows_per_group);
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn body_rows(html: &str) -> usize {
+        let body = html.split("<tbody>").nth(1).unwrap();
+        body.matches("<tr>").count()
+    }
+
+    #[test]
+    fn fixture_round_trip_renders_types_and_values() {
+        let dir = TempDir::new("round_trip");
+        let html = render_parquet(&dir.fixture(10, 1_000), &Caps::default()).unwrap();
+        assert!(html.contains("10 rows · 5 columns · zstd"), "{html}");
+        assert!(
+            html.contains(
+                r#"<th>line_item_usage_start_date<span class="col-type">timestamp(ms, UTC)</span></th>"#
+            ),
+            "{html}"
+        );
+        assert!(html.contains("decimal(38,10)"), "{html}");
+        assert!(html.contains("<td>[1, 2, 3]</td>"), "{html}");
+        assert!(
+            html.contains(r#"<td>{"Team": "web", "Env": "prod"}</td>"#),
+            "{html}"
+        );
+        assert!(html.contains("<td></td>"), "{html}");
+        assert!(!html.contains("sheet-truncated"), "{html}");
+    }
+
+    #[test]
+    fn renders_empty_file_with_header_and_no_rows() {
+        let dir = TempDir::new("empty");
+        let html = render_parquet(&dir.fixture(0, 1_000), &Caps::default()).unwrap();
+        assert!(html.contains("0 rows"), "{html}");
+        assert!(html.contains("<thead>"), "{html}");
+        assert!(html.contains("No rows."), "{html}");
+    }
+
+    #[test]
+    fn preview_spans_small_row_groups() {
+        let dir = TempDir::new("small_groups");
+        let path = dir.fixture(1_000, 100);
+        let reader =
+            parquet::file::reader::SerializedFileReader::new(std::fs::File::open(&path).unwrap())
+                .unwrap();
+        use parquet::file::reader::FileReader;
+        assert_eq!(reader.metadata().num_row_groups(), 10);
+        let html = render_parquet(&path, &Caps::default()).unwrap();
+        assert_eq!(body_rows(&html), 1_000);
+        assert!(!html.contains("sheet-truncated"), "{html}");
+    }
+
+    #[test]
+    fn preview_stops_at_the_row_budget() {
+        let dir = TempDir::new("row_budget");
+        let caps = Caps {
+            max_rows: 50,
+            ..Caps::default()
+        };
+        let html = render_parquet(&dir.fixture(6_000, 6_000), &caps).unwrap();
+        assert_eq!(body_rows(&html), 50);
+        assert!(html.contains("Showing first 50 of 6,000 rows."), "{html}");
+    }
+
+    struct Counting(std::fs::File, Arc<AtomicU64>);
+
+    impl parquet::file::reader::Length for Counting {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+    }
+
+    impl parquet::file::reader::ChunkReader for Counting {
+        type T = CountingRead;
+
+        fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+            Ok(CountingRead(self.0.get_read(start)?, self.1.clone()))
+        }
+
+        fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+            self.1.fetch_add(length as u64, AtomicOrdering::SeqCst);
+            self.0.get_bytes(start, length)
+        }
+    }
+
+    struct CountingRead(
+        <std::fs::File as parquet::file::reader::ChunkReader>::T,
+        Arc<AtomicU64>,
+    );
+
+    impl std::io::Read for CountingRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n as u64, AtomicOrdering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn render_from_reader_reads_a_small_part_of_a_large_file() {
+        let dir = TempDir::new("bounded_read");
+        let path = dir.fixture(300_000, 300_000);
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        let read = Arc::new(AtomicU64::new(0));
+        let reader = Counting(std::fs::File::open(&path).unwrap(), read.clone());
+        let html = render_from_reader(reader, &Caps::default()).unwrap();
+        assert_eq!(body_rows(&html), 5_000);
+        let bytes_read = read.load(AtomicOrdering::SeqCst);
+        eprintln!("bounded read: {bytes_read} of {file_len} bytes");
+        assert!(bytes_read < file_len / 4, "{bytes_read} of {file_len}");
+    }
+
+    #[test]
+    fn render_from_reader_rejects_a_cut_off_file() {
+        let dir = TempDir::new("cut_off");
+        let bytes = std::fs::read(dir.fixture(1_000, 1_000)).unwrap();
+        let cut = dir.0.join("cut.parquet");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        let err = render_parquet(&cut, &Caps::default()).unwrap_err();
+        assert!(err.contains("Can't read this Parquet file:"), "{err}");
+    }
+
+    #[test]
+    fn render_parquet_refuses_oversized_column_chunks() {
+        let dir = TempDir::new("oversized_chunks");
+        let caps = Caps {
+            max_column_chunk_bytes: 1,
+            ..Caps::default()
+        };
+        let err = render_parquet(&dir.fixture(1_000, 1_000), &caps).unwrap_err();
+        assert!(
+            err.contains("declares a column larger than MDViewer will preview"),
+            "{err}"
+        );
     }
 }
