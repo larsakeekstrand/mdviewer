@@ -57,6 +57,9 @@ calamine = "0.36"
 # features (deflate/bzip2/lzma/...) are needed here.
 zip = { version = "8", default-features = false }
 
+# Parquet preview: footer/metadata + column-chunk reads. No arrow in the shipped build.
+parquet = { version = "60", default-features = false, features = ["snap", "zstd", "flate2-zlib-rs", "lz4", "brotli"] }
+
 # macOS-only: native WKWebView print-to-PDF (paginated, silent save).
 # objc2 0.6 core with the 0.3 framework wrappers Tauri 2.11 uses internally.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -100,6 +103,11 @@ tauri-plugin-single-instance = "~2.4"
 [dev-dependencies]
 # Builds xlsx fixtures in-test so no binary blobs live in the repo.
 rust_xlsxwriter = "0.98"
+# Parquet fixtures are written in-test; arrow stays dev-only.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+arrow-array = "60"
+arrow-schema = "60"
+bytes = "1"
 
 [profile.release]
 opt-level = "s"
