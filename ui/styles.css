@@ -1834,9 +1834,22 @@ pre.code-view {
   top: 0;
 }
 
+.sheet-body .col-type {
+  display: block;
+  font-size: 0.8em;
+  font-weight: 400;
+  color: var(--sidebar-muted);
+}
+
 .sheet-truncated,
-.sheet-empty {
+.sheet-empty,
+.sheet-summary {
   color: var(--sidebar-muted);
   font-style: italic;
   margin: 8px 0 0;
+}
+
+.sheet-summary {
+  font-style: normal;
+  margin: 0 0 8px;
 }

@@ -95,11 +95,11 @@ pub fn tool_defs() -> Value {
     json!([
         {
             "name": "open_document",
-            "description": "Open a markdown, image, PDF, spreadsheet, or 3D model file in the MDViewer window so the user can see it. Optionally scroll to a 1-based source line (markdown only).",
+            "description": "Open a markdown, image, PDF, spreadsheet, Parquet, or 3D model file in the MDViewer window so the user can see it. Optionally scroll to a 1-based source line (markdown only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a markdown, image, PDF, spreadsheet (.xlsx/.xlsm/.xlsb/.xls/.ods), or 3D model (.stl/.3mf/.obj) file. Relative paths resolve against this MCP server's working directory (the project root)." },
+                    "path": { "type": "string", "description": "Path to a markdown, image, PDF, spreadsheet (.xlsx/.xlsm/.xlsb/.xls/.ods), Parquet table (.parquet), or 3D model (.stl/.3mf/.obj) file. Relative paths resolve against this MCP server's working directory (the project root)." },
                     "line": { "type": "integer", "description": "Optional 1-based line in the markdown source to scroll to and highlight." }
                 },
                 "required": ["path"]
@@ -192,7 +192,7 @@ const IMAGE_EXTS: [&str; 9] = [
     "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "svg",
 ];
 const PDF_EXTS: [&str; 1] = ["pdf"];
-const SHEET_EXTS: [&str; 5] = ["xlsx", "xlsm", "xlsb", "xls", "ods"];
+const SHEET_EXTS: [&str; 6] = ["xlsx", "xlsm", "xlsb", "xls", "ods", "parquet"];
 const MODEL_EXTS: [&str; 3] = ["stl", "3mf", "obj"];
 
 fn ext_of(path: &str) -> Option<String> {
@@ -780,6 +780,8 @@ mod tests {
             "s.xlsb",
             "s.xls",
             "s.ods",
+            "s.parquet",
+            "S.PARQUET",
             "m.stl",
             "m.STL",
             "m.3mf",

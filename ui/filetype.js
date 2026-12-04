@@ -4,7 +4,7 @@ export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 export const MARKDOWN_EXT = /\.(md|markdown|mdown|mkd|mkdn)$/i;
 
 export const PDF_EXT = /\.pdf$/i;
-export const SHEET_EXT = /\.(xlsx|xlsm|xlsb|xls|ods)$/i;
+export const SHEET_EXT = /\.(xlsx|xlsm|xlsb|xls|ods|parquet)$/i;
 export const MODEL_EXT = /\.(stl|3mf|obj)$/i;
 
 /** How a file is shown. `code` is the fallback on purpose: an extension we

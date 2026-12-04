@@ -58,6 +58,8 @@ test("viewKind resolves each family, case-insensitively", () => {
   assert.equal(viewKind("macro.xlsm"), "sheet");
   assert.equal(viewKind("binary.xlsb"), "sheet");
   assert.equal(viewKind("open.ods"), "sheet");
+  assert.equal(viewKind("cur-00001.snappy.parquet"), "sheet");
+  assert.equal(viewKind("A.PARQUET"), "sheet");
   assert.equal(viewKind("main.rs"), "code");
 });
 
