@@ -1,4 +1,6 @@
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
 use parquet::record::Field;
+use parquet::schema::types::Type;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -116,6 +118,68 @@ pub fn truncate_cell(s: String, max_chars: usize) -> (String, bool) {
     }
 }
 
+pub fn type_label(t: &Type) -> String {
+    let info = t.get_basic_info();
+    if t.is_group() {
+        return match (info.logical_type_ref(), info.converted_type()) {
+            (Some(LogicalType::List), _) | (_, ConvertedType::LIST) => "list",
+            (Some(LogicalType::Map), _)
+            | (_, ConvertedType::MAP)
+            | (_, ConvertedType::MAP_KEY_VALUE) => "map",
+            _ => "struct",
+        }
+        .to_string();
+    }
+    let unit = |u: &TimeUnit| match u {
+        TimeUnit::MILLIS => "ms",
+        TimeUnit::MICROS => "us",
+        TimeUnit::NANOS => "ns",
+    };
+    if let Some(lt) = info.logical_type_ref() {
+        match lt {
+            LogicalType::String | LogicalType::Enum => return "string".into(),
+            LogicalType::Json => return "json".into(),
+            LogicalType::Uuid => return "uuid".into(),
+            LogicalType::Float16 => return "float16".into(),
+            LogicalType::Date => return "date".into(),
+            LogicalType::Decimal(d) => return format!("decimal({},{})", d.precision, d.scale),
+            LogicalType::Integer(i) => {
+                let u = if i.is_signed { "" } else { "u" };
+                return format!("{u}int{}", i.bit_width);
+            }
+            LogicalType::Time(t) => return format!("time({})", unit(&t.unit)),
+            LogicalType::Timestamp(t) => {
+                let utc = if t.is_adjusted_to_u_t_c { ", UTC" } else { "" };
+                return format!("timestamp({}{utc})", unit(&t.unit));
+            }
+            _ => {}
+        }
+    }
+    match info.converted_type() {
+        ConvertedType::UTF8 => return "string".into(),
+        ConvertedType::DECIMAL => {
+            return format!("decimal({},{})", t.get_precision(), t.get_scale());
+        }
+        ConvertedType::DATE => return "date".into(),
+        ConvertedType::TIMESTAMP_MILLIS => return "timestamp(ms)".into(),
+        ConvertedType::TIMESTAMP_MICROS => return "timestamp(us)".into(),
+        _ => {}
+    }
+    match t.get_physical_type() {
+        PhysicalType::BOOLEAN => "bool".into(),
+        PhysicalType::INT32 => "int32".into(),
+        PhysicalType::INT64 => "int64".into(),
+        PhysicalType::INT96 => "timestamp".into(),
+        PhysicalType::FLOAT => "float".into(),
+        PhysicalType::DOUBLE => "double".into(),
+        PhysicalType::BYTE_ARRAY => "binary".into(),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => match t {
+            Type::PrimitiveType { type_length, .. } => format!("fixed({type_length})"),
+            Type::GroupType { .. } => unreachable!(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +264,52 @@ mod tests {
         assert_eq!(truncate_cell("abc".into(), 5), ("abc".into(), false));
         assert_eq!(truncate_cell("åäöü".into(), 2), ("åä".into(), true));
         assert_eq!(truncate_cell("😀😀".into(), 1), ("😀".into(), true));
+    }
+
+    #[test]
+    fn type_label_covers_logical_converted_and_physical_types() {
+        let schema = parquet::schema::parser::parse_message_type("
+            message m {
+              optional binary s (STRING);
+              optional binary legacy_s (UTF8);
+              optional binary raw;
+              optional int64 big;
+              optional int32 small (INTEGER(8, true));
+              optional int64 unsigned (INTEGER(64, false));
+              optional fixed_len_byte_array(16) cost (DECIMAL(38, 10));
+              optional int32 d (DATE);
+              optional int64 ts (TIMESTAMP(MILLIS, true));
+              optional int64 local_ts (TIMESTAMP(MICROS, false));
+              optional int96 legacy_ts;
+              optional double amount;
+              optional boolean flag;
+              optional fixed_len_byte_array(4) fx;
+              optional group tags (MAP) { repeated group key_value { required binary key (STRING); optional binary value (STRING); } }
+              optional group ids (LIST) { repeated group list { optional int64 element; } }
+              optional group product { optional binary name (STRING); }
+            }").unwrap();
+        let labels: Vec<String> = schema.get_fields().iter().map(|f| type_label(f)).collect();
+        assert_eq!(
+            labels,
+            [
+                "string",
+                "string",
+                "binary",
+                "int64",
+                "int8",
+                "uint64",
+                "decimal(38,10)",
+                "date",
+                "timestamp(ms, UTC)",
+                "timestamp(us)",
+                "timestamp",
+                "double",
+                "bool",
+                "fixed(4)",
+                "map",
+                "list",
+                "struct",
+            ]
+        );
     }
 }
