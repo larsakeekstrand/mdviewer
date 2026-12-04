@@ -164,14 +164,15 @@ of doing nothing.
 
 Each tab can be viewed rendered (default) or raw. Toggle with the **Raw** button at the top-right of the tab bar, or via the **Actions ▸ Toggle Raw** menu item, or via the right-click context menu. The toggle is per tab.
 
-### PDF and spreadsheet files
+### PDF, spreadsheet, and Parquet files
 
-PDFs render in the same built-in viewer your browser uses, so search inside a PDF with its own controls rather than MDViewer's ⌘F. Spreadsheets show cell values and cached formula results as a plain data table — no fonts, colors, column widths, charts, or pivot tables, and a formula written by a tool that doesn't cache its result shows `0`. 
-Parquet files (`.parquet`) show a summary line (row count, column count, compression), each column's name and type, and the first rows — as many as fit in 200,000 cells, at most 5,000. Only those rows are read, so a large file opens quickly; a notice says "Showing first N of M rows" when the file has more. MDViewer doesn't search or page through the whole file, so ⌘F only finds values in the rows shown. Encrypted files and files with oversized column chunks are refused with a message.
+PDFs render in the same built-in viewer your browser uses, so search inside a PDF with its own controls rather than MDViewer's ⌘F. Spreadsheets show cell values and cached formula results as a plain data table — no fonts, colors, column widths, charts, or pivot tables, and a formula written by a tool that doesn't cache its result shows `0`.
 
-Neither PDFs nor spreadsheets support Raw view, in-app editing, or Review Mode.
+Parquet files (`.parquet`) show a summary line (row count, column count, compression), each column's name and type, and the first rows — as many as fit in 200,000 cells, at most 5,000. Only those rows are read, so a large file opens quickly; a notice says "Showing first N of M rows" when the file has more. MDViewer doesn't search or page through the whole file, so ⌘F only finds values in the rows shown. Encrypted files, files with oversized column chunks, and files whose schema is nested too deeply or is too large to preview are refused with a message.
 
-Spreadsheets can be exported. **Export as PDF** reproduces the table as you see it on screen, scaling a wide sheet down so no columns are lost off the page edge. **Export as HTML** writes a standard document-style table — readable and correctly structured, but without the denser spreadsheet styling the app uses on screen. PDF tabs cannot be exported at all: the document is rendered by the system's PDF viewer, which MDViewer cannot read back.
+PDFs, spreadsheets, and Parquet files don't support Raw view, in-app editing, or Review Mode.
+
+Spreadsheets and Parquet files can be exported, the same way. **Export as PDF** reproduces the table as you see it on screen, scaling a wide sheet down so no columns are lost off the page edge. **Export as HTML** writes a standard document-style table — readable and correctly structured, but without the denser spreadsheet styling the app uses on screen. PDF tabs cannot be exported at all: the document is rendered by the system's PDF viewer, which MDViewer cannot read back.
 
 ### 3D models
 

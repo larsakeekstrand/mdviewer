@@ -5,7 +5,7 @@ preview, GitHub-flavored markdown rendering, Mermaid diagrams, KaTeX math,
 copy-button on code blocks, git status decoration in the tree, live reload,
 an Open Recent menu, an in-app update check against GitHub Releases, a custom
 right-click context menu, a default-app file association for markdown files,
-in-app source editing with live preview, a rotatable 3D viewer for STL/3MF/OBJ models, file management from the tree, and a
+in-app source editing with live preview, a rotatable 3D viewer for STL/3MF/OBJ models, a table preview of Parquet files, file management from the tree, and a
 Review Mode that annotates rendered blocks and copies a structured review to the
 clipboard for pasting into an AI coding assistant, and a one-click installer for
 a Claude Code hook that auto-opens the plan/spec files Claude writes, and an MCP server that lets Claude Code open documents in the viewer and request in-app reviews.
@@ -72,9 +72,13 @@ src-tauri/
                     precheck (declared-bytes cap, Bambu refusal); unit-tested
     xlsx.rs       — calamine workbook → HTML tables; pure Cell/Sheet types,
                     Excel serial-date conversion, row/cell/byte caps (unit-tested)
-    parquet_view.rs— parquet crate (no Arrow) → HTML table: summary line, typed
-                    headers, first rows within a cell budget; check_footer /
-                    check_column_chunks guards (unit-tested)
+    parquet_view.rs — parquet crate (no Arrow) → HTML table: summary line,
+                      typed headers, first rows within a leaf-cell budget,
+                      type-aware bounded cell formatting; check_footer /
+                      check_column_chunks guards (unit-tested)
+    parquet_footer.rs — non-recursive Thrift compact walker over FileMetaData:
+                      check_schema refuses deep/huge/malformed schemas before
+                      the crate parses them (unit-tested)
     menu.rs       — native menu bar; on_menu_event handler emits JS events
     recent.rs     — JSON-persisted recent-folders list + last_folder (app_data_dir)
     fs_ops.rs     — validate_name, duplicate_candidate, within_root, create_file,
@@ -348,18 +352,26 @@ icon.svg          — source for icon regeneration
 - **Parquet files**: `src-tauri/src/parquet_view.rs` renders a preview:
   a summary line (rows · columns · codecs), typed column headers
   (`.col-type`, `.sheet-summary`), and the first rows — as many as fit in
-  200,000 cells, at most 5,000. `commands::render_file_sync` calls it
+  200,000 cells (counted per *leaf* column, so a wide struct gets fewer
+  rows), at most 5,000. `commands::render_file_sync` calls it
   *before* its whole-file `std::fs::read`. Guards run before any row is
   read: `check_footer` (PAR1 magic, encrypted PARE refused, footer ≤ 64 MiB
-  and within the file) and `check_column_chunks` (any column chunk in any
-  row group declaring > 2 GiB uncompressed is refused). The read is bounded
+  and within the file), `parquet_footer::check_schema` (see "Parquet schema
+  depth" below) and `check_column_chunks` (any column chunk in any
+  row group declaring > 2 GiB uncompressed is refused). Cells format through
+  `format_cell` with the column's `cell_format` (nanosecond and local
+  timestamps, UUIDs; out-of-range dates fall back to the raw integer, huge
+  decimals to a `<decimal(P,S)>` label) and stop appending at
+  `max_cell_chars`. The read is bounded
   to the footer plus the pages for the shown rows, so cost follows page
-  size, not file size (a test measured 3.9% of a 1.8 MB, 300k-row file).
+  size, not file size (the test asserts < 25%; one run observed 3.7% of a
+  3.7 MB, 300k-row fixture).
   `ui/filetype.js` classifies `.parquet` as the existing `sheet` view kind,
   so find, render cache, retained DOM and HTML/PDF export work unchanged.
   MCP `open_document` accepts it via `SHEET_EXTS` in `mcp.rs`. Notices are
   never silent: "Showing first N of M rows.", cut cell text, and a mid-read
-  error that keeps the rows read so far.
+  error that keeps the rows read so far (an error before the first row is
+  a plain "Can't read this Parquet file: …" error instead, cut to 300 chars).
 - **Spreadsheets**: `src-tauri/src/xlsx.rs` (calamine) renders
   xlsx/xlsm/xlsb/xls/ods to HTML tables (`.sheet-body` in `#preview`) in
   `render_file`, in an arm placed *above* the `is_binary` check because xlsx
@@ -815,6 +827,25 @@ Windows-specific gotchas:
   running out of memory on a file the user opened, not code execution — the
   check is defense in depth. Also expect real files to read one dictionary
   page (writers default ≤ 1 MiB) per column in addition to the data pages.
+- **Parquet schema depth kills the process, not the tab**: the `parquet`
+  crate builds the schema tree recursively with no depth limit. A ~32 KB
+  footer with a ~4,000-deep group chain overflows the stack — an abort, which
+  `commands::blocking` can't catch, so the whole app dies. Depth ~1,000 also
+  overflows inside the row reader, and depth × leaves is quadratic in memory
+  (a 168 KB file reached 862 MB inside `SerializedFileReader::new`). The
+  crate's thrift module is private in v60, so `parquet_footer::check_schema`
+  walks the compact-protocol `FileMetaData` itself and refuses depth > 64,
+  > 100,000 elements, a leaf-depth total > 1,000,000, or malformed bytes
+  before the crate sees the footer. Keep it ahead of
+  `SerializedFileReader::new`, and keep it non-recursive (explicit stacks for
+  the schema tree and for skipped containers, nesting cap 64) — a recursive
+  walker would reintroduce the overflow it exists to prevent.
+- **Accepted Parquet residual: one row holding a list of millions of
+  elements.** Levels are run-length encoded, so a small file can make the
+  record API build a giant `Vec<Field>` for a single row, and nothing outside
+  the crate can bound it. Accepted as the same class as the OOM risk above
+  (out of memory on a file the user opened, not code execution). A crash on
+  open can recur at every launch, because session restore reopens the tab.
 - **calamine ignores the 1904 date system**: `ExcelDateTime::is_1904()`
   isn't public in calamine 0.36.1, so `xlsx.rs`'s hand-rolled
   `excel_serial_to_iso` always assumes the 1900 epoch. A workbook saved in

@@ -252,8 +252,8 @@ The file is untrusted.
   - *The check.* Before reading rows, `render_parquet` looks at the first row
     group's column chunks in the footer and refuses the file if any chunk
     declares a `total_uncompressed_size` above `max_column_chunk_bytes`
-    (2 GiB), with a clear message ("This Parquet file declares a column larger
-    than MDViewer will preview"). The limit is per column chunk, not per row
+    (2 GiB), with a clear message ("Can't read this Parquet file: it declares
+    a column larger than MDViewer will preview"). The limit is per column chunk, not per row
     group, because one page never exceeds its chunk, and summing a 125-column
     CUR row group could trip a legitimate file. 2 GiB is far above anything a
     real writer produces for one column of one row group (pages are ~1 MB,
@@ -273,6 +273,36 @@ The file is untrusted.
 - **Output escaping** as above; nothing reaches the DOM except through
   `escape_html`-ed HTML set by the existing render path.
 - Plan a `security-reviewer` pass before merge.
+
+### Decisions after the security review
+
+The `security-reviewer` pass found ways to take down the whole app, not just
+the tab. These were decided after it:
+
+- **Schema pre-check (added).** The crate builds the schema tree recursively
+  with no depth limit. A ~32 KB footer with a chain of ~4,000 nested groups
+  overflows the stack; that is a process abort, which `commands::blocking`
+  cannot catch, so the app dies. A depth around 1,000 also overflows inside
+  the row reader, and depth × leaf count is quadratic in memory (a 168 KB file
+  reached 862 MB inside `SerializedFileReader::new`). The crate's thrift
+  module is private in v60, so a new pure module, `parquet_footer.rs`, walks
+  the Thrift compact encoding of `FileMetaData` itself, reading only each
+  `SchemaElement`'s `num_children`. It never recurses: explicit stacks track
+  both the schema tree and skipped containers (nesting cap 64). After
+  `check_footer`, `render_from_reader` reads the footer bytes and refuses a
+  schema deeper than 64, with more than 100,000 elements, whose leaf depths
+  sum past 1,000,000, or that is malformed, before calling the crate.
+- **Bounded formatting (added).** Huge `DECIMAL` precision or scale (> 76)
+  shows a `<decimal(P,S)>` label instead of the crate's quadratic `to_string`;
+  cell formatting stops appending at `max_cell_chars`; crate error text is cut
+  to 300 characters; the cell budget counts leaf columns, not top-level fields.
+- **One row with a list of millions of elements (accepted risk).** Repetition
+  and definition levels are run-length encoded, so a small file can make the
+  record API build a giant `Vec<Field>` for a single row, and the record API
+  offers no way to bound it. The user accepted this as the same class as the
+  decompression-bomb gap above: the app can run out of memory on a file the
+  user chose to open, not run code. Note that a crash on open can repeat at
+  the next launch, because session restore reopens the tab.
 
 ## Cross-platform
 
