@@ -3,6 +3,11 @@
 User-facing notes for each release. The release workflow extracts the section
 matching the tag into the GitHub release page and the in-app "What's new" modal.
 
+## [Unreleased]
+
+### Added
+- **Parquet files open as tables.** Opening a `.parquet` file shows a summary (rows, columns, compression), typed column headers, and the first rows, reading only what it shows so even large files open fast. Claude Code can open them too.
+
 ## [1.25.1] - 2026-12-02
 
 MDViewer stays responsive in large projects.

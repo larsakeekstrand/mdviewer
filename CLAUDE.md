@@ -14,8 +14,9 @@ Repo: https://github.com/larsakeekstrand/mdviewer
 
 ## Stack
 
-- **Backend** (`src-tauri/`): Tauri 2.11, Rust edition 2021, MSRV 1.80.
+- **Backend** (`src-tauri/`): Tauri 2.11, Rust edition 2021, MSRV 1.88.
   - `comrak` (GFM markdown) + `syntect` (server-side syntax highlighting).
+  - `parquet` 60 (no Arrow; Arrow is a dev-dependency for test fixtures only).
   - `notify` + `notify-debouncer-full` for file watching.
   - `ureq` + `semver` for the update check (GitHub API).
   - `tauri-plugin-dialog` for Open File / Open Folder native pickers and the
@@ -71,6 +72,9 @@ src-tauri/
                     precheck (declared-bytes cap, Bambu refusal); unit-tested
     xlsx.rs       — calamine workbook → HTML tables; pure Cell/Sheet types,
                     Excel serial-date conversion, row/cell/byte caps (unit-tested)
+    parquet_view.rs— parquet crate (no Arrow) → HTML table: summary line, typed
+                    headers, first rows within a cell budget; check_footer /
+                    check_column_chunks guards (unit-tested)
     menu.rs       — native menu bar; on_menu_event handler emits JS events
     recent.rs     — JSON-persisted recent-folders list + last_folder (app_data_dir)
     fs_ops.rs     — validate_name, duplicate_candidate, within_root, create_file,
@@ -341,6 +345,21 @@ icon.svg          — source for icon regeneration
   match, but nobody has observed it. If it turns out blank on Windows, add
   an "Open in default application" fallback via `open_path` — and note `pdf`
   is deliberately absent from `UNSAFE_OPEN_EXTS` and must not be added there.
+- **Parquet files**: `src-tauri/src/parquet_view.rs` renders a preview:
+  a summary line (rows · columns · codecs), typed column headers
+  (`.col-type`, `.sheet-summary`), and the first rows — as many as fit in
+  200,000 cells, at most 5,000. `commands::render_file_sync` calls it
+  *before* its whole-file `std::fs::read`. Guards run before any row is
+  read: `check_footer` (PAR1 magic, encrypted PARE refused, footer ≤ 64 MiB
+  and within the file) and `check_column_chunks` (any column chunk in any
+  row group declaring > 2 GiB uncompressed is refused). The read is bounded
+  to the footer plus the pages for the shown rows, so cost follows page
+  size, not file size (a test measured 3.9% of a 1.8 MB, 300k-row file).
+  `ui/filetype.js` classifies `.parquet` as the existing `sheet` view kind,
+  so find, render cache, retained DOM and HTML/PDF export work unchanged.
+  MCP `open_document` accepts it via `SHEET_EXTS` in `mcp.rs`. Notices are
+  never silent: "Showing first N of M rows.", cut cell text, and a mid-read
+  error that keeps the rows read so far.
 - **Spreadsheets**: `src-tauri/src/xlsx.rs` (calamine) renders
   xlsx/xlsm/xlsb/xls/ods to HTML tables (`.sheet-body` in `#preview`) in
   `render_file`, in an arm placed *above* the `is_binary` check because xlsx
@@ -788,6 +807,14 @@ Windows-specific gotchas:
   on a file the user opened, not code execution — but it's why
   `max_declared_bytes` exists as a cheap (~14µs) precheck, and why that
   precheck is documented as *defense-in-depth*, not a bound.
+- **The Parquet arm must precede `std::fs::read`** in
+  `commands::render_file_sync`; after it, every file is read whole before the
+  preview can bound anything. The 2 GiB per-column-chunk check is a
+  backstop, not a bound: page headers can declare sizes that disagree with
+  the footer, so a crafted file can still exhaust memory. Worst case is
+  running out of memory on a file the user opened, not code execution — the
+  check is defense in depth. Also expect real files to read one dictionary
+  page (writers default ≤ 1 MiB) per column in addition to the data pages.
 - **calamine ignores the 1904 date system**: `ExcelDateTime::is_1904()`
   isn't public in calamine 0.36.1, so `xlsx.rs`'s hand-rolled
   `excel_serial_to_iso` always assumes the 1900 epoch. A workbook saved in

@@ -30,6 +30,7 @@ A markdown viewer and editor for macOS and Windows with a VS Code–style file t
 - **Image files** — click an image (`png`, `jpg`, `gif`, `webp`, `avif`, `bmp`, `ico`, `svg`) to view it at actual size, with live reload when it changes on disk
 - **3D model viewing** — open `.stl`, `.3mf`, and `.obj` files in a rotatable 3D view with a grid and the model's dimensions in mm (plain 3MF models only; Bambu Studio project files are not supported)
 - **PDF and spreadsheet preview** — open `.pdf` files in the built-in viewer, and `.xlsx` / `.xlsm` / `.xlsb` / `.xls` / `.ods` workbooks as browsable data tables (cell values and cached formula results — the data, not the original document's appearance)
+- **Parquet preview** — open `.parquet` files as a table of typed columns with a summary (rows · columns · compression) and the first rows; it's a preview, not a full data browser
 - **Open from Finder** — set MDViewer as the default app for `.md` files and double-click to open them
 - **Multiple windows** — open several projects side by side, one per window (**File ▸ New Window**, ⌘⇧N; **Open Folder…** re-roots the focused window instead). Each window has its own tree, tabs, editor buffers, and Review Mode. Files opened from Finder, the command line, or a Claude Code session (the hook and the MCP tools) land in the window whose project already contains them, opening a new window when none does. Quitting (⌘Q) and relaunching restores every window, with its tabs and screen position.
 - File menu with **Open File…**, **Open Folder…**, **New Window**, and **Open Recent** (persisted)
@@ -137,7 +138,7 @@ that case.
 - The **active tab's file is revealed in the tree** — its folders expand, its row scrolls into view, and it's highlighted with an accent bar — so you always know which file you're looking at. (Files opened from outside the current folder simply aren't highlighted.)
 - Every file on disk is shown — including dotfiles, entries matched by `.gitignore`, and `node_modules` / `target`.
 - The tree updates live: files added, removed, or renamed by other apps in the root or any expanded folder appear without reopening the folder, and git badges refresh with them.
-- Markdown files render as a preview; image files open as images; PDFs open in the built-in PDF viewer; spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) render as data tables; 3D models (`.stl`, `.3mf`, `.obj`) open in a rotatable 3D view; code and other text files are shown with syntax highlighting and a line-number gutter (binary files show a "can't preview" notice).
+- Markdown files render as a preview; image files open as images; PDFs open in the built-in PDF viewer; spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) and Parquet files render as data tables; 3D models (`.stl`, `.3mf`, `.obj`) open in a rotatable 3D view; code and other text files are shown with syntax highlighting and a line-number gutter (binary files show a "can't preview" notice).
 
 ### Tabs
 
@@ -165,7 +166,10 @@ Each tab can be viewed rendered (default) or raw. Toggle with the **Raw** button
 
 ### PDF and spreadsheet files
 
-PDFs render in the same built-in viewer your browser uses, so search inside a PDF with its own controls rather than MDViewer's ⌘F. Spreadsheets show cell values and cached formula results as a plain data table — no fonts, colors, column widths, charts, or pivot tables, and a formula written by a tool that doesn't cache its result shows `0`. Neither file type supports Raw view, in-app editing, or Review Mode.
+PDFs render in the same built-in viewer your browser uses, so search inside a PDF with its own controls rather than MDViewer's ⌘F. Spreadsheets show cell values and cached formula results as a plain data table — no fonts, colors, column widths, charts, or pivot tables, and a formula written by a tool that doesn't cache its result shows `0`. 
+Parquet files (`.parquet`) show a summary line (row count, column count, compression), each column's name and type, and the first rows — as many as fit in 200,000 cells, at most 5,000. Only those rows are read, so a large file opens quickly; a notice says "Showing first N of M rows" when the file has more. MDViewer doesn't search or page through the whole file, so ⌘F only finds values in the rows shown. Encrypted files and files with oversized column chunks are refused with a message.
+
+Neither PDFs nor spreadsheets support Raw view, in-app editing, or Review Mode.
 
 Spreadsheets can be exported. **Export as PDF** reproduces the table as you see it on screen, scaling a wide sheet down so no columns are lost off the page edge. **Export as HTML** writes a standard document-style table — readable and correctly structured, but without the denser spreadsheet styling the app uses on screen. PDF tabs cannot be exported at all: the document is rendered by the system's PDF viewer, which MDViewer cannot read back.
 
