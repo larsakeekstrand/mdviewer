@@ -12,6 +12,7 @@ mod menu;
 mod model;
 #[cfg(target_os = "macos")]
 mod open_files;
+pub mod parquet_footer;
 pub mod parquet_view;
 #[cfg(target_os = "macos")]
 mod pdf_postprocess;

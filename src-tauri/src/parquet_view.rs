@@ -1,4 +1,5 @@
 use crate::code::escape_html;
+use crate::parquet_footer::{check_schema, SchemaLimits};
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit, Type as PhysicalType};
 use parquet::file::reader::{ChunkReader, FileReader, SerializedFileReader};
 use parquet::record::Field;
@@ -12,6 +13,9 @@ pub struct Caps {
     pub max_cell_chars: usize,
     pub max_footer_bytes: u64,
     pub max_column_chunk_bytes: u64,
+    pub max_schema_depth: usize,
+    pub max_schema_elements: usize,
+    pub max_leaf_path_total: u64,
 }
 
 impl Default for Caps {
@@ -22,6 +26,19 @@ impl Default for Caps {
             max_cell_chars: 32_767,
             max_footer_bytes: 64 * 1024 * 1024,
             max_column_chunk_bytes: 2 * 1024 * 1024 * 1024,
+            max_schema_depth: 64,
+            max_schema_elements: 100_000,
+            max_leaf_path_total: 1_000_000,
+        }
+    }
+}
+
+impl Caps {
+    fn schema_limits(&self) -> SchemaLimits {
+        SchemaLimits {
+            max_schema_depth: self.max_schema_depth,
+            max_schema_elements: self.max_schema_elements,
+            max_leaf_path_total: self.max_leaf_path_total,
         }
     }
 }
@@ -324,6 +341,11 @@ fn render_from_reader<R: ChunkReader + 'static>(reader: R, caps: &Caps) -> Resul
         .try_into()
         .map_err(|_| "the file is cut off or corrupt".to_string())?;
     check_footer(len, &tail, caps)?;
+    let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    let footer = reader
+        .get_bytes(len - 8 - footer_len, footer_len as usize)
+        .map_err(|e| e.to_string())?;
+    check_schema(&footer, &caps.schema_limits())?;
 
     let file = SerializedFileReader::new(reader).map_err(|e| e.to_string())?;
     let meta = file.metadata();
@@ -875,6 +897,98 @@ mod tests {
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
         let err = render_parquet(&cut, &Caps::default()).unwrap_err();
         assert!(err.contains("Can't read this Parquet file:"), "{err}");
+    }
+
+    fn write_nested_schema(path: &std::path::Path, depth: usize) {
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::writer::SerializedFileWriter;
+        let mut schema = String::from("required int32 leaf;");
+        for i in (0..depth).rev() {
+            schema = format!("required group g{i} {{ {schema} }}");
+        }
+        let schema =
+            parquet::schema::parser::parse_message_type(&format!("message m {{ {schema} }}"))
+                .unwrap();
+        let writer = SerializedFileWriter::new(
+            std::fs::File::create(path).unwrap(),
+            Arc::new(schema),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        writer.close().unwrap();
+    }
+
+    fn crafted_file(path: &std::path::Path, depth: usize, leaves: usize) {
+        fn varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        let mut m = vec![0x15, 0x02, 0x19, 0xFC];
+        varint(&mut m, (depth + leaves + 1) as u64);
+        m.extend([0x48, 0x01, b'r', 0x15, 0x02, 0x00]);
+        for i in 0..depth {
+            let kids = if i + 1 == depth { leaves } else { 1 };
+            m.extend([0x35, 0x00, 0x18, 0x01, b'a', 0x15]);
+            varint(&mut m, (kids as u64) << 1);
+            m.push(0x00);
+        }
+        for _ in 0..leaves {
+            m.extend([0x15, 0x02, 0x25, 0x00, 0x18, 0x01, b'a', 0x00]);
+        }
+        m.extend([0x16, 0x00, 0x19, 0x0C, 0x00]);
+        let mut f = b"PAR1".to_vec();
+        f.extend(&m);
+        f.extend((m.len() as u32).to_le_bytes());
+        f.extend(b"PAR1");
+        std::fs::write(path, f).unwrap();
+    }
+
+    #[test]
+    fn render_parquet_refuses_a_stack_overflowing_schema_chain() {
+        let dir = TempDir::new("crafted_chain");
+        let path = dir.0.join("chain.parquet");
+        crafted_file(&path, 4_000, 1);
+        assert_eq!(
+            render_parquet(&path, &Caps::default()).unwrap_err(),
+            "Can't read this Parquet file: its schema is nested too deeply to preview"
+        );
+    }
+
+    #[test]
+    fn render_parquet_refuses_quadratic_leaf_paths() {
+        let dir = TempDir::new("crafted_wide");
+        let path = dir.0.join("wide.parquet");
+        crafted_file(&path, 60, 20_000);
+        assert_eq!(
+            render_parquet(&path, &Caps::default()).unwrap_err(),
+            "Can't read this Parquet file: its schema is too large to preview"
+        );
+        crafted_file(&path, 3, 2);
+        assert!(render_parquet(&path, &Caps::default()).is_ok());
+    }
+
+    #[test]
+    fn render_parquet_refuses_a_deeply_nested_schema() {
+        let dir = TempDir::new("deep_schema");
+        let path = dir.0.join("deep.parquet");
+        write_nested_schema(&path, 100);
+        let err = render_parquet(&path, &Caps::default()).unwrap_err();
+        assert_eq!(
+            err,
+            "Can't read this Parquet file: its schema is nested too deeply to preview"
+        );
+    }
+
+    #[test]
+    fn render_parquet_accepts_a_schema_within_the_depth_limit() {
+        let dir = TempDir::new("shallow_schema");
+        let path = dir.0.join("shallow.parquet");
+        write_nested_schema(&path, 10);
+        let html = render_parquet(&path, &Caps::default()).unwrap();
+        assert!(html.contains("0 rows"), "{html}");
     }
 
     #[test]
