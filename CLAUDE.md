@@ -361,7 +361,8 @@ icon.svg          — source for icon regeneration
   row group declaring > 2 GiB uncompressed is refused). Cells format through
   `format_cell` with the column's `cell_format` (nanosecond and local
   timestamps, UUIDs; out-of-range dates fall back to the raw integer, huge
-  decimals to a `<decimal(P,S)>` label) and stop appending at
+  decimals — precision/scale > 76 or more than 32 data bytes — to a
+  `<decimal(P,S)>` label) and stop appending at
   `max_cell_chars`. The read is bounded
   to the footer plus the pages for the shown rows, so cost follows page
   size, not file size (the test asserts < 25%; one run observed 3.7% of a
@@ -835,11 +836,24 @@ Windows-specific gotchas:
   (a 168 KB file reached 862 MB inside `SerializedFileReader::new`). The
   crate's thrift module is private in v60, so `parquet_footer::check_schema`
   walks the compact-protocol `FileMetaData` itself and refuses depth > 64,
-  > 100,000 elements, a leaf-depth total > 1,000,000, or malformed bytes
-  before the crate sees the footer. Keep it ahead of
-  `SerializedFileReader::new`, and keep it non-recursive (explicit stacks for
-  the schema tree and for skipped containers, nesting cap 64) — a recursive
-  walker would reintroduce the overflow it exists to prevent.
+  > 100,000 elements, a leaf-depth total > 1,000,000, or malformed bytes;
+  `render_from_reader` runs it on the footer bytes before
+  `SerializedFileReader::new` is called, so the crate never parses a
+  refused footer. Keep it there, and keep it non-recursive (explicit stacks
+  for the schema tree and for skipped containers, nesting cap 64) — a
+  recursive walker would reintroduce the overflow it exists to prevent.
+  It must also match wire types **strictly**: the crate decodes every field
+  id it knows by its schema type and ignores the declared compact type, so
+  a walker that trusts the declared type can be steered past the schema
+  (`num_children` declared as i64, the schema list declared as a SET, or a
+  schema hidden inside a "binary" version field all bypassed an earlier
+  version). For every field the crate decodes up to the schema
+  (FileMetaData 1-7, SchemaElement 1-10, LogicalType and its member structs,
+  TimeUnit, KeyValue, ColumnOrder) a declared type other than the crate's
+  is refused as corrupt; the expected types come from the crate's
+  `thrift_struct!`/`thrift_union!` definitions in parquet 60.2.0 — re-check
+  them when bumping the crate. Row-group contents are skipped generically
+  (the crate needs the schema before field 4 and ignores a later field 2).
 - **Accepted Parquet residual: one row holding a list of millions of
   elements.** Levels are run-length encoded, so a small file can make the
   record API build a giant `Vec<Field>` for a single row, and nothing outside

@@ -292,6 +292,20 @@ the tab. These were decided after it:
   `check_footer`, `render_from_reader` reads the footer bytes and refuses a
   schema deeper than 64, with more than 100,000 elements, whose leaf depths
   sum past 1,000,000, or that is malformed, before calling the crate.
+  A re-review found the walker could be bypassed by declaring a field with a
+  different wire type than the crate reads it as (the crate decodes known
+  field ids by their schema type, not the declared one). The walker now
+  requires the crate's own wire type for every field id the crate decodes up
+  to and including the schema (FileMetaData fields 1-7, SchemaElement 1-10,
+  LogicalType and its member structs, TimeUnit, KeyValue, ColumnOrder) and
+  refuses a mismatch as corrupt metadata. Row-group contents (field 4) are
+  skipped generically: the crate refuses field 4 before the schema and
+  ignores any later field 2, so nothing inside a row group can change the
+  schema it builds.
+- **Decimal byte length (added).** A `DECIMAL` value with more than 32 bytes
+  of data (76 digits fit in 32) also shows the label: the crate's conversion
+  is quadratic in the byte length, and such values compress to almost
+  nothing.
 - **Bounded formatting (added).** Huge `DECIMAL` precision or scale (> 76)
   shows a `<decimal(P,S)>` label instead of the crate's quadratic `to_string`;
   cell formatting stops appending at `max_cell_chars`; crate error text is cut
@@ -313,7 +327,7 @@ macOS-only, as for every view kind.
 ## Verification
 
 - Unit tests (Rust): `is_parquet_path`; `rows_to_show` across narrow/wide/empty;
-  `format_field` for every `Field` variant used; `type_label`; HTML escaping of
+  `format_cell` for every `Field` variant used; `type_label`; HTML escaping of
   hostile column names and values; footer-size refusal; column-chunk-size refusal; truncation notices; a
   fixture round-trip (write a small file in-test with timestamps, decimals, a
   map column and nulls, render it, check the HTML).
