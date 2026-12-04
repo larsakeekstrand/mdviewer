@@ -2471,6 +2471,8 @@ const EXPORT_PAGE_CSS = `
 html { color-scheme: light; }
 body { margin: 0; background: #ffffff; }
 .markdown-body { box-sizing: border-box; min-width: 200px; max-width: 980px; margin: 0 auto; padding: 32px 24px; }
+.col-type { display: block; font-size: 0.8em; font-weight: 400; color: #59636e; }
+.sheet-summary { color: #59636e; margin: 0 0 8px; }
 `;
 
 /** Menu entry point: pick a destination, then export. */
