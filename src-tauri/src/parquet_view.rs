@@ -266,6 +266,45 @@ pub fn preview_html(p: &Preview) -> String {
     out
 }
 
+pub fn check_footer(file_len: u64, tail: &[u8; 8], caps: &Caps) -> Result<(), String> {
+    match &tail[4..] {
+        b"PAR1" => {}
+        b"PARE" => return Err("encrypted Parquet files are not supported".to_string()),
+        _ => return Err("not a Parquet file".to_string()),
+    }
+    let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    if footer_len + 8 > file_len {
+        return Err("the file is cut off or corrupt".to_string());
+    }
+    if footer_len > caps.max_footer_bytes {
+        return Err("its metadata is too large to preview".to_string());
+    }
+    Ok(())
+}
+
+pub fn check_column_chunks(uncompressed_sizes: &[i64], caps: &Caps) -> Result<(), String> {
+    let too_big = |&s: &i64| u64::try_from(s).map_or(true, |s| s > caps.max_column_chunk_bytes);
+    if uncompressed_sizes.iter().any(too_big) {
+        return Err(
+            "This Parquet file declares a column larger than MDViewer will preview".to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn codec_name(c: parquet::basic::Compression) -> &'static str {
+    use parquet::basic::Compression as C;
+    match c {
+        C::UNCOMPRESSED => "uncompressed",
+        C::SNAPPY => "snappy",
+        C::GZIP(_) => "gzip",
+        C::LZO => "lzo",
+        C::BROTLI(_) => "brotli",
+        C::LZ4 | C::LZ4_RAW => "lz4",
+        C::ZSTD(_) => "zstd",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +528,50 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("&lt;script&gt;"), "{html}");
+    }
+
+    fn tail(len: u32, magic: &[u8; 4]) -> [u8; 8] {
+        let mut t = [0u8; 8];
+        t[..4].copy_from_slice(&len.to_le_bytes());
+        t[4..].copy_from_slice(magic);
+        t
+    }
+
+    #[test]
+    fn check_footer_rejects_truncated_and_non_parquet() {
+        let c = Caps::default();
+        assert!(check_footer(1_000, &tail(100, b"PAR1"), &c).is_ok());
+        assert!(check_footer(1_000, &tail(100, b"PK\x03\x04"), &c)
+            .unwrap_err()
+            .contains("not a Parquet file"));
+        assert!(check_footer(1_000, &tail(100, b"PARE"), &c)
+            .unwrap_err()
+            .contains("encrypted"));
+        assert!(check_footer(50, &tail(100, b"PAR1"), &c)
+            .unwrap_err()
+            .contains("cut off or corrupt"));
+        assert!(check_footer(u64::MAX, &tail(u32::MAX, b"PAR1"), &c)
+            .unwrap_err()
+            .contains("too large"));
+    }
+
+    #[test]
+    fn check_column_chunks_refuses_oversized_columns_only() {
+        let c = Caps::default();
+        assert!(check_column_chunks(&[1 << 20, 900 << 20, 2 << 30], &c).is_ok());
+        let err = check_column_chunks(&[1 << 20, (2 << 30) + 1], &c).unwrap_err();
+        assert!(
+            err.contains("declares a column larger than MDViewer will preview"),
+            "{err}"
+        );
+        assert!(check_column_chunks(&[-1], &c).is_err());
+    }
+
+    #[test]
+    fn codec_name_is_short_and_lowercase() {
+        use parquet::basic::{Compression, ZstdLevel};
+        assert_eq!(codec_name(Compression::ZSTD(ZstdLevel::default())), "zstd");
+        assert_eq!(codec_name(Compression::SNAPPY), "snappy");
+        assert_eq!(codec_name(Compression::UNCOMPRESSED), "uncompressed");
     }
 }
