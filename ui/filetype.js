@@ -6,6 +6,11 @@ export const MARKDOWN_EXT = /\.(md|markdown|mdown|mkd|mkdn)$/i;
 export const PDF_EXT = /\.pdf$/i;
 export const SHEET_EXT = /\.(xlsx|xlsm|xlsb|xls|ods|parquet)$/i;
 export const MODEL_EXT = /\.(stl|3mf|obj)$/i;
+export const HTML_EXT = /\.(html?|xhtml)$/i;
+
+/** HTML shows as source in-app; this gates "Open in Browser" for the
+ *  rendered page. Mirrors `commands::is_html_path`. */
+export const isHtmlPath = (path) => HTML_EXT.test(path || "");
 
 /** How a file is shown. `code` is the fallback on purpose: an extension we
  *  don't recognize degrades to source view instead of failing to open. */

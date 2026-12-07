@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  isHtmlPath,
   viewKind,
   isEditable,
   hasSplitPreview,
@@ -112,4 +113,15 @@ test("viewKind classifies 3D model files case-insensitively", () => {
     assert.equal(viewKind(p), "model", p);
   }
   assert.equal(viewKind("p.scad"), "code");
+});
+
+test("isHtmlPath matches html/htm/xhtml only", () => {
+  for (const p of ["/a/b.html", "/a/B.HTM", "x.xhtml"]) assert.equal(isHtmlPath(p), true, p);
+  for (const p of ["/a/b.md", "/a/html", "a.shtml", "a.hta", "", null]) {
+    assert.equal(isHtmlPath(p), false, String(p));
+  }
+});
+
+test("html files still view as code", () => {
+  assert.equal(viewKind("/a/index.html"), "code");
 });

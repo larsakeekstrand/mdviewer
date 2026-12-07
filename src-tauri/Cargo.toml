@@ -71,6 +71,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSResponder",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "objc2-app-kit"] }
 # Native PDF re-layout / page-number stamping (pdf_postprocess.rs).

@@ -209,6 +209,7 @@ pub fn run(startup: Startup) {
             commands::check_update,
             commands::open_url,
             commands::open_path,
+            commands::open_in_browser,
             commands::path_within_dir,
             commands::save_export,
             export::export_pdf,

@@ -582,6 +582,68 @@ pub fn open_path(path: String) -> Result<(), String> {
     opener::open(&path).map_err(|e| format!("failed to open path: {e}"))
 }
 
+fn is_html_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|s| s.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
+        .unwrap_or(false)
+}
+
+/// Whether `open_in_browser` may hand `p` to a browser: an HTML regular file
+/// whose symlink-resolved target is HTML too, and that `open_path` would open.
+fn browser_openable(p: &Path) -> bool {
+    p.is_file()
+        && is_html_path(p)
+        && p.canonicalize().map(|c| is_html_path(&c)).unwrap_or(false)
+        && !refuses_to_open(p)
+}
+
+/// The app registered for `https:` links, i.e. the user's default browser.
+/// Asked for explicitly because the `.html` file type is often claimed by an
+/// editor, so a plain `open` would show the source again.
+#[cfg(target_os = "macos")]
+fn default_browser_app() -> Option<PathBuf> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    let probe = NSURL::URLWithString(&NSString::from_str("https://example.com"))?;
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&probe)?;
+    Some(PathBuf::from(app.path()?.to_string()))
+}
+
+fn open_html_in_browser(p: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = default_browser_app() {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-a")
+            .arg(&app)
+            .arg(p)
+            .status()
+            .map_err(|e| format!("failed to open in browser: {e}"))?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "failed to open in browser: open exited with {status}"
+            ))
+        };
+    }
+    opener::open(p).map_err(|e| format!("failed to open in browser: {e}"))
+}
+
+/// Open an HTML file in the default web browser to see it rendered; the
+/// in-app view of `.html` is source only.
+#[tauri::command]
+pub async fn open_in_browser(path: String) -> Result<(), String> {
+    blocking(move || {
+        let p = Path::new(&path);
+        if !browser_openable(p) {
+            return Err(format!("not an HTML file: {path}"));
+        }
+        open_html_in_browser(p)
+    })
+    .await
+}
+
 /// Whether `path`, with symlinks resolved, is `dir` itself or nested inside it.
 /// Export uses this to refuse inlining files that escape the opened workspace:
 /// the canonicalize step closes the symlink-escape a textual path check misses
@@ -1440,6 +1502,39 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn html_path_matches_html_extensions_only() {
+        for name in ["a.html", "A.HTML", "b.htm", "c.xhtml"] {
+            assert!(is_html_path(Path::new(name)), "{name}");
+        }
+        for name in ["a.md", "html", "a.html.app", "a.hta", "a.shtml"] {
+            assert!(!is_html_path(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn browser_openable_requires_existing_html_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("mdviewer-browser-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("page.html");
+        std::fs::write(&page, b"<p>hi</p>").unwrap();
+        let other = dir.join("payload.txt");
+        std::fs::write(&other, b"x").unwrap();
+        let link = dir.join("innocent.html");
+        let _ = std::fs::remove_file(&link);
+        symlink(&other, &link).unwrap();
+
+        assert!(browser_openable(&page));
+        assert!(!browser_openable(&other));
+        assert!(!browser_openable(&link));
+        assert!(!browser_openable(&dir.join("missing.html")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

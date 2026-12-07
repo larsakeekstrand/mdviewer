@@ -40,6 +40,7 @@ import {
   isExportable,
   rendersFromDisk,
   bustsCacheOnChange,
+  isHtmlPath,
 } from "./filetype.js";
 import { modeForPath } from "./editor-modes.js";
 import { modelFormat, keepCamera } from "./model.js";
@@ -112,6 +113,7 @@ const themeBtn = document.getElementById("toggle-theme");
 const splitter = document.getElementById("splitter");
 const editBtn = document.getElementById("toggle-edit");
 const reviewBtn = document.getElementById("toggle-review");
+const browserBtn = document.getElementById("open-browser");
 const saveBtn = document.getElementById("save-file");
 const editorPane = document.getElementById("editor-pane");
 const editorSplitter = document.getElementById("editor-splitter");
@@ -548,6 +550,10 @@ async function init() {
   editBtn.addEventListener("click", onToggleEdit);
   reviewBtn.addEventListener("click", onToggleReview);
   saveBtn.addEventListener("click", () => saveActive());
+  browserBtn.addEventListener("click", () => {
+    const t = activeTab();
+    if (t && isHtmlPath(t.path)) openInBrowser(t.path);
+  });
   themeBtn.addEventListener("click", onToggleTheme);
   updateThemeButton();
 
@@ -1618,6 +1624,7 @@ function renderTabBar() {
       editBtn.setAttribute("aria-pressed", t.editing ? "true" : "false");
     }
     saveBtn.hidden = !t.editing;
+    browserBtn.hidden = !isHtmlPath(t.path);
     rawBtn.hidden = !hasRawToggle(kind) || t.editing;
     if (hasRawToggle(kind)) {
       rawBtn.textContent = t.raw ? "Rendered" : "Raw";
@@ -2404,6 +2411,15 @@ let transientErrorTimer = null;
 /** Show a short-lived error banner without disturbing the rendered document
  *  (unlike showError, which clears the preview). Used for transient operation
  *  failures — task-list toggles and export. */
+async function openInBrowser(path) {
+  try {
+    await invoke("open_in_browser", { path });
+  } catch (e) {
+    console.error("open_in_browser failed", e);
+    showTransientError(`Couldn't open in browser: ${e}`);
+  }
+}
+
 function showTransientError(msg) {
   let banner = document.getElementById("task-error-banner");
   if (!banner) {
@@ -3968,6 +3984,9 @@ document.addEventListener("contextmenu", (ev) => {
     items.push({ label: "Rename…", action: () => renameTreeEntry(treeRow) });
     if (!isDir) {
       items.push({ label: "Duplicate", action: () => duplicateTreeEntry(treeRow) });
+    }
+    if (!isDir && isHtmlPath(absolute)) {
+      items.push({ label: "Open in Browser", action: () => openInBrowser(absolute) });
     }
     items.push({ label: "Delete", action: () => deleteTreeEntry(treeRow) });
     items.push("---");
