@@ -3,6 +3,15 @@
 User-facing notes for each release. The release workflow extracts the section
 matching the tag into the GitHub release page and the in-app "What's new" modal.
 
+## [1.27.0] - 2026-12-07
+
+Open HTML files in your web browser.
+
+### Added
+- **Open HTML files in your browser.** HTML files still show as source in
+  MDViewer. Click **Open in Browser** in the toolbar, or right-click an HTML
+  file in the file tree, to see the rendered page in your default web browser.
+
 ## [1.27.0-rc.1] - 2026-12-07
 
 Beta: open HTML files in your web browser.

@@ -31,6 +31,7 @@ A markdown viewer and editor for macOS and Windows with a VS Code–style file t
 - **3D model viewing** — open `.stl`, `.3mf`, and `.obj` files in a rotatable 3D view with a grid and the model's dimensions in mm (plain 3MF models only; Bambu Studio project files are not supported)
 - **PDF and spreadsheet preview** — open `.pdf` files in the built-in viewer, and `.xlsx` / `.xlsm` / `.xlsb` / `.xls` / `.ods` workbooks as browsable data tables (cell values and cached formula results — the data, not the original document's appearance)
 - **Parquet preview** — open `.parquet` files as a table of typed columns with a summary (rows · columns · compression) and the first rows; it's a preview, not a full data browser
+- **HTML files in your browser** — `.html` / `.htm` / `.xhtml` files show as source; **Open in Browser** opens the rendered page in your default web browser
 - **Open from Finder** — set MDViewer as the default app for `.md` files and double-click to open them
 - **Multiple windows** — open several projects side by side, one per window (**File ▸ New Window**, ⌘⇧N; **Open Folder…** re-roots the focused window instead). Each window has its own tree, tabs, editor buffers, and Review Mode. Files opened from Finder, the command line, or a Claude Code session (the hook and the MCP tools) land in the window whose project already contains them, opening a new window when none does. Quitting (⌘Q) and relaunching restores every window, with its tabs and screen position.
 - File menu with **Open File…**, **Open Folder…**, **New Window**, and **Open Recent** (persisted)
@@ -138,7 +139,7 @@ that case.
 - The **active tab's file is revealed in the tree** — its folders expand, its row scrolls into view, and it's highlighted with an accent bar — so you always know which file you're looking at. (Files opened from outside the current folder simply aren't highlighted.)
 - Every file on disk is shown — including dotfiles, entries matched by `.gitignore`, and `node_modules` / `target`.
 - The tree updates live: files added, removed, or renamed by other apps in the root or any expanded folder appear without reopening the folder, and git badges refresh with them.
-- Markdown files render as a preview; image files open as images; PDFs open in the built-in PDF viewer; spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) and Parquet files render as data tables; 3D models (`.stl`, `.3mf`, `.obj`) open in a rotatable 3D view; code and other text files are shown with syntax highlighting and a line-number gutter (binary files show a "can't preview" notice).
+- Markdown files render as a preview; image files open as images; PDFs open in the built-in PDF viewer; spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) and Parquet files render as data tables; 3D models (`.stl`, `.3mf`, `.obj`) open in a rotatable 3D view; code and other text files (including HTML) are shown with syntax highlighting and a line-number gutter (binary files show a "can't preview" notice).
 
 ### Tabs
 
@@ -177,6 +178,10 @@ Spreadsheets and Parquet files can be exported, the same way. **Export as PDF** 
 ### 3D models
 
 `.stl`, `.3mf`, and `.obj` files open in a 3D view. Drag to rotate, scroll or pinch to zoom, right-drag (or Shift-drag) to pan, and click **Reset view** or double-click to re-frame the model. The camera is kept across live reloads and theme changes. Bambu Studio project 3MFs are not supported — export a plain 3MF instead. Models can't be searched, edited, reviewed, or exported.
+
+### HTML files
+
+`.html`, `.htm`, and `.xhtml` files show as highlighted source, which you can edit. To see the rendered page, click **Open in Browser** in the toolbar, or right-click the file in the tree and choose **Open in Browser**. The page opens in your default web browser (the app that handles web links), not in whichever app is registered for `.html` files, which is often a code editor. The browser loads it as a local `file://` page, so pages that fetch data from neighbouring files may not work fully.
 
 ### Review Mode
 
@@ -223,7 +228,7 @@ stable than final releases.
 
 ### Right-click
 
-Right-clicking anywhere in the preview shows a compact menu with Copy / Copy Source / Show Raw·Rendered. Right-clicking in the source editor or any text field (search box, inline rename, review note) shows a compact **Cut / Copy / Paste / Select All** menu. Right-clicking a row in the file tree shows **Copy Relative Path** (relative to the sidebar root) and **Copy Absolute Path**, file management actions (**New File…**, **New Folder…**, **Rename…**, **Duplicate**, **Delete**), and on folder rows a **Search in Folder…** entry that opens a sidebar takeover for content search inside that folder. Right-clicking the sidebar background offers the same file management and search actions for the whole tree root. macOS's default text menu (Look Up, Translate, Writing Tools, Speech, …) is suppressed.
+Right-clicking anywhere in the preview shows a compact menu with Copy / Copy Source / Show Raw·Rendered. Right-clicking in the source editor or any text field (search box, inline rename, review note) shows a compact **Cut / Copy / Paste / Select All** menu. Right-clicking a row in the file tree shows **Copy Relative Path** (relative to the sidebar root) and **Copy Absolute Path**, file management actions (**New File…**, **New Folder…**, **Rename…**, **Duplicate**, **Delete**), **Open in Browser** on HTML files, and on folder rows a **Search in Folder…** entry that opens a sidebar takeover for content search inside that folder. Right-clicking the sidebar background offers the same file management and search actions for the whole tree root. macOS's default text menu (Look Up, Translate, Writing Tools, Speech, …) is suppressed.
 
 ## Build from source
 
